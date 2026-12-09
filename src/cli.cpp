@@ -1,0 +1,454 @@
+#include "cli.h"
+
+#include <QBuffer>
+#include <QCommandLineParser>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLoggingCategory>
+#include <QSaveFile>
+#include <algorithm>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <optional>
+#include <thread>
+
+#include "segment.h"
+
+namespace cli {
+
+namespace {
+
+Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
+
+constexpr const char *usageLine =
+    "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
+    "[--candidate n] [--no-crop] [--force] [--json]";
+
+// A cutout is a picture's worth of pixels at most: zlib's default effort
+// takes seconds over a large one for about a tenth smaller a file.
+constexpr int pngQuality = 80;
+
+void print(FILE *stream, const QString &text) { fprintf(stream, "%s\n", qPrintable(text)); }
+void print(FILE *stream, const QJsonObject &object) {
+    fprintf(stream, "%s", QJsonDocument(object).toJson().constData());
+}
+
+int fail(const QString &message) {
+    print(stderr, message);
+    return failed;
+}
+
+// Qt's error strings are one line, but a message quoted from elsewhere (a
+// codec's, onnxruntime's) may not be: a script reads one.
+QString oneLine(QString text) { return text.replace('\n', ' ').trimmed(); }
+
+int wrong(const QString &message) {
+    print(stderr, message);
+    print(stderr, usageLine);
+    return usage;
+}
+
+// "120,45" as a point, or nothing when it isn't one.
+std::optional<QPointF> parsePoint(const QString &text) {
+    const QStringList parts = text.split(',');
+    if (parts.size() != 2)
+        return std::nullopt;
+    bool okX = false, okY = false;
+    const double x = parts[0].trimmed().toDouble(&okX);
+    const double y = parts[1].trimmed().toDouble(&okY);
+    if (!okX || !okY || !std::isfinite(x) || !std::isfinite(y))
+        return std::nullopt;
+    return QPointF(x, y);
+}
+
+// "x,y,w,h" as a box, or nothing when it isn't one or is empty.
+std::optional<QRectF> parseBox(const QString &text) {
+    const QStringList parts = text.split(',');
+    if (parts.size() != 4)
+        return std::nullopt;
+    double values[4];
+    for (int i = 0; i < 4; ++i) {
+        bool ok = false;
+        values[i] = parts[i].trimmed().toDouble(&ok);
+        if (!ok || !std::isfinite(values[i]))
+            return std::nullopt;
+    }
+    const QRectF box(values[0], values[1], values[2], values[3]);
+    if (box.width() <= 0 || box.height() <= 0)
+        return std::nullopt;
+    return box;
+}
+
+// The picture upright, as it's shown, whether from a file or a pipe.
+QImage read(QIODevice *device, QString *error) {
+    QImageReader reader(device);
+    reader.setAutoTransform(true);
+    // Large photos are fine: the model sees a 1024 pixel copy, and the
+    // cutout is the picture's own pixels.
+    reader.setAllocationLimit(1024);
+    QImage image = reader.read();
+    if (image.isNull())
+        *error = reader.errorString();
+    return image;
+}
+
+// The size the picture will be read at, upright, from its header alone; or
+// invalid when the header doesn't say.
+QSize uprightSize(const QString &path) {
+    QImageReader reader(path);
+    reader.setAutoTransform(true);
+    QSize size = reader.size();
+    if (size.isValid() && (reader.transformation() & QImageIOHandler::TransformationRotate90))
+        size.transpose();
+    return size;
+}
+
+// An output that's there but isn't a file or a folder (/dev/null, a FIFO, a
+// terminal) can't be replaced as a file is, so it's written straight to.
+bool special(const QString &path) {
+    const QFileInfo file(path);
+    return file.exists() && !file.isFile() && !file.isDir();
+}
+
+// Why the PNG can't be written at `path`, said before the model runs, or
+// nothing. As writePng writes it: a new file beside it, renamed over it.
+QString unwritable(const QString &path) {
+    const QFileInfo file(path);
+    if (file.isDir())
+        return "it's a folder";
+    if (special(path))
+        return file.isWritable() ? QString() : QString("permission denied");
+    const QFileInfo folder(file.absolutePath());
+    if (!folder.isDir())
+        return "there's no folder " + folder.filePath();
+    if (!folder.isWritable())
+        return "can't write in " + folder.filePath();
+    return {};
+}
+
+// The PNG made whole before any of it goes out, so a write that fails is
+// omalift's to say in one line, not the PNG library's.
+QByteArray png(const QImage &image) {
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    image.save(&buffer, "PNG", pngQuality);
+    return bytes;
+}
+
+bool writeAll(QFile &file, const QByteArray &bytes) { return file.write(bytes) == bytes.size() && file.flush(); }
+
+bool writePng(const QImage &image, const QString &path, QString *error) {
+    if (special(path)) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || !writeAll(file, png(image))) {
+            *error = file.errorString();
+            return false;
+        }
+        return true;
+    }
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly) || !image.save(&file, "PNG", pngQuality) || !file.commit()) {
+        *error = file.errorString();
+        return false;
+    }
+    return true;
+}
+
+QString describe(const QRectF &box) {
+    return QString("%1,%2,%3,%4").arg(box.x()).arg(box.y()).arg(box.width()).arg(box.height());
+}
+
+// What's wrong with a box or the points for a picture of `size`, or nothing.
+QString outside(QSize size, const QList<segment::Point> &points, const std::optional<QRectF> &boxed) {
+    const segment::Geometry geometry = segment::Geometry::of(size);
+    for (const segment::Point &point : points)
+        if (!geometry.contains(point.at))
+            return QString("%1,%2 is outside the picture, which is %3x%4.")
+                .arg(point.at.x()).arg(point.at.y()).arg(size.width()).arg(size.height());
+    if (boxed && !QRectF(QPointF(0, 0), QSizeF(size)).contains(*boxed))
+        return QString("The box %1 isn't inside the picture, which is %2x%3.")
+            .arg(describe(*boxed)).arg(size.width()).arg(size.height());
+    return {};
+}
+
+QJsonArray candidates(const segment::Masks &masks) {
+    QJsonArray measures;
+    for (int k = 0; k < 3; ++k) {
+        const segment::Confidence c = segment::measure(masks, k);
+        measures.append(QJsonObject{{"score", double(c.score)}, {"area", c.area}, {"border", c.border},
+                                    {"sides", QJsonObject{{"top", c.top}, {"bottom", c.bottom},
+                                                          {"left", c.left}, {"right", c.right}}},
+                                    {"stability", c.stability}, {"whole", c.whole}, {"held", c.held},
+                                    {"inside", c.boxed}, {"confident", segment::confident(c)}});
+    }
+    return measures;
+}
+
+QJsonArray scores(const segment::Masks &masks) {
+    QJsonArray scores;
+    for (float score : masks.scores)
+        scores.append(double(score));
+    return scores;
+}
+
+QJsonObject boxJson(const QRectF &box) {
+    return QJsonObject{{"x", box.x()}, {"y", box.y()}, {"width", box.width()}, {"height", box.height()}};
+}
+
+}  // namespace
+
+int run(const QStringList &arguments) {
+    QElapsedTimer clock;
+    clock.start();
+    QCommandLineParser parser;
+    parser.setApplicationDescription(
+        "Lift the subject out of a picture onto transparency, as a PNG cropped to it. With no box and no point, "
+        "the subject is whatever the picture was taken round, as a screenshot of a region is.");
+    parser.addPositionalArgument("file", "The picture, or - to read it from standard input.");
+    const QCommandLineOption help({"h", "help"}, "Show this help.");
+    const QCommandLineOption output({"o", "output"},
+                                    "The PNG to write (default <name>-cutout.png here, cutout.png from standard "
+                                    "input), or - for standard output.",
+                                    "file");
+    const QCommandLineOption box({"b", "box"},
+                                 "A box round the subject, in the upright picture's pixels: its left and top, "
+                                 "width and height. Drawn with some room round it is best.",
+                                 "x,y,w,h");
+    const QCommandLineOption at({"a", "at"}, "A point on the subject; repeat for more.", "x,y");
+    const QCommandLineOption exclude({"x", "exclude"}, "A point that isn't part of it; repeat for more.", "x,y");
+    const QCommandLineOption candidate("candidate",
+                                       "Which of the model's three readings: 0 a part, 1 the thing, 2 the thing "
+                                       "and more (default: the one it's surest of).",
+                                       "n");
+    const QCommandLineOption noCrop("no-crop", "Keep the picture's whole size instead of cropping to the subject.");
+    const QCommandLineOption force("force", "Lift it even when the model isn't sure it's a subject.");
+    const QCommandLineOption json("json", "Say what was lifted as JSON.");
+    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &force, &json})
+        parser.addOption(*option);
+    if (!parser.parse(QStringList{"omalift"} + arguments))
+        return wrong(parser.errorText());
+    if (parser.isSet(help)) {
+        fprintf(stdout, "%s", qPrintable(parser.helpText()));
+        print(stdout, "\nExit status: 0 lifted; 1 nothing found, only background; 2 a command line it can't "
+                      "use; 3 couldn't run (no model, a picture it can't read, an output it can't write). On 1 "
+                      "and 3, one line on standard error says why.");
+        return done;
+    }
+    const QStringList files = parser.positionalArguments();
+    if (files.size() != 1)
+        return wrong(files.isEmpty() ? "Which picture?" : "One picture at a time: " + files.join(' '));
+    const QString path = files.first();
+    const bool fromInput = path == "-";
+
+    QList<segment::Point> points;
+    for (const auto &[option, include] : {std::pair{&at, true}, std::pair{&exclude, false}})
+        for (const QString &value : parser.values(*option)) {
+            const std::optional<QPointF> point = parsePoint(value);
+            if (!point)
+                return wrong("Not a point: " + value + " (it takes x,y in pixels).");
+            points << segment::Point{*point, include};
+        }
+    if (!parser.isSet(at) && parser.isSet(exclude) && !parser.isSet(box))
+        return wrong("--exclude takes away from a subject, so it needs --at or --box as well.");
+    std::optional<QRectF> boxed;
+    if (parser.isSet(box)) {
+        boxed = parseBox(parser.value(box));
+        if (!boxed)
+            return wrong("Not a box: " + parser.value(box) + " (it takes x,y,w,h in pixels, w and h above 0).");
+    }
+    int chosen = -1;
+    if (parser.isSet(candidate)) {
+        bool ok = false;
+        chosen = parser.value(candidate).toInt(&ok);
+        if (!ok || chosen < 0 || chosen > 2)
+            return wrong("Not a candidate: " + parser.value(candidate) + " (it takes 0, 1 or 2).");
+    }
+    if (parser.isSet(output) && parser.value(output).isEmpty())
+        return wrong("Write where? -o takes a file, or - for standard output.");
+    const bool toOutput = parser.value(output) == "-";
+    const QString out = toOutput ? QString("-")
+                                 : QFileInfo(parser.isSet(output) ? parser.value(output)
+                                             : fromInput          ? QString("cutout.png")
+                                                                  : QFileInfo(path).completeBaseName() + "-cutout.png")
+                                       .absoluteFilePath();
+    // The same file by any name: a link to the picture, or the picture
+    // through a linked folder. An output not there yet is its folder's real
+    // path and its own name; a picture not there is never matched.
+    if (!fromInput && !toOutput && QFileInfo::exists(path)) {
+        const QFileInfo target(out);
+        const QString real = target.exists() ? target.canonicalFilePath()
+                                             : QFileInfo(target.absolutePath()).canonicalFilePath() + '/' + target.fileName();
+        if (real == QFileInfo(path).canonicalFilePath())
+            return wrong("Won't write over the picture itself: " + out);
+    }
+    // With the PNG on standard output, what would be said goes to standard
+    // error, so a pipe gets the picture alone.
+    FILE *const report = toOutput ? stderr : stdout;
+    // A box or point off a picture is the command line's fault whatever else
+    // is wrong, so it's said first when the file's header gives its size.
+    if (!fromInput) {
+        if (const QSize size = uprightSize(path); size.isValid())
+            if (const QString problem = outside(size, points, boxed); !problem.isEmpty())
+                return wrong(problem);
+    }
+
+    // Missing a model is said before a picture is read, so a script finds
+    // out at once, whatever it pipes in.
+    if (const segment::Error problem = segment::available())
+        return fail(problem.detail);
+    // And an output it can't write, before the model's two seconds.
+    if (!toOutput)
+        if (const QString why = unwritable(out); !why.isEmpty())
+            return fail("Could not write " + out + ": " + why + ".");
+
+    QString error;
+    QImage image;
+    if (fromInput) {
+        QFile input;
+        if (!input.open(stdin, QIODevice::ReadOnly))
+            return fail("Could not read standard input: " + input.errorString());
+        QByteArray bytes = input.readAll();
+        if (bytes.isEmpty())
+            return fail("Could not read a picture from standard input: nothing came in.");
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::ReadOnly);
+        image = read(&buffer, &error);
+        if (image.isNull())
+            return fail("Could not read a picture from standard input: " + oneLine(error));
+    } else {
+        QFile file(path);
+        if (!QFileInfo(path).isFile())
+            return fail("No such file: " + path);
+        if (!file.open(QIODevice::ReadOnly))
+            return fail("Could not read " + path + ": " + file.errorString());
+        image = read(&file, &error);
+        if (image.isNull())
+            return fail("Could not read " + path + ": " + oneLine(error));
+    }
+    qCDebug(timing, "picture read in %lld ms", clock.elapsed());
+    if (const QString problem = outside(image.size(), points, boxed); !problem.isEmpty())
+        return wrong(problem);
+    // Neither box nor point: the picture was taken round the subject, as a
+    // screenshot of a region is, so the whole of it is the box.
+    const bool whole = !boxed && points.isEmpty();
+
+    segment::Segmenter segmenter;
+    // The decoder opens (about an eighth of a second) while the encoder reads.
+    segment::Error decoderProblem;
+    std::thread decoderOpening([&] { decoderProblem = segmenter.openDecoder(); });
+    segment::Embedding embedding;
+    const segment::Error encodeProblem = segmenter.encode(image, &embedding);
+    decoderOpening.join();
+    if (encodeProblem)
+        return fail(oneLine(encodeProblem.detail));
+    if (decoderProblem)
+        return fail(oneLine(decoderProblem.detail));
+    qCDebug(timing, "read in %lld ms from the start", clock.elapsed());
+    // One picture, one decode: the encoder's memory can go now.
+    segmenter.releaseEncoder();
+    // One point picks the whole subject under it (segment::pick), and on
+    // background, or on what the model isn't sure of, lifts nothing. A box,
+    // or the whole picture, does the same within it, with or without points,
+    // and holds to the gate even when a candidate is asked for: only points
+    // on the subject (--at) are the caller's own say.
+    const bool pointed = parser.isSet(at);
+    segment::Masks masks;
+    segment::Decision decision;
+    // With neither box nor point, the box is the picture inset by a
+    // twentieth; when that reads no subject, by a tenth (README.md has why).
+    const QList<double> insets = whole ? QList<double>(segment::framedInsets.begin(), segment::framedInsets.end())
+                                       : QList<double>{0};
+    for (double inset : insets) {
+        if (whole)
+            boxed = segment::framedBox(image.size(), inset);
+        if (const segment::Error problem = segmenter.decode(embedding, points, &masks, boxed.value_or(QRectF())))
+            return fail(oneLine(problem.detail));
+        masks.framed = whole;
+        decision = segment::decide(masks, chosen, int(points.size()), boxed.has_value(), pointed);
+        if (decision.lifts)
+            break;
+    }
+    chosen = decision.reading;
+    if (!decision.lifts && !parser.isSet(force)) {
+        const QString where = whole  ? QString("in the picture")
+                              : boxed ? "in " + describe(*boxed)
+                                      : QString("at %1,%2").arg(points.first().at.x()).arg(points.first().at.y());
+        const QString why = segment::refusal(masks, decision, pointed);
+        if (parser.isSet(json)) {
+            QJsonObject answer{{"lifted", false}, {"reason", why}, {"scores", scores(masks)},
+                               {"candidates", candidates(masks)}};
+            if (boxed)
+                answer.insert("box", boxJson(*boxed));
+            print(report, answer);
+        }
+        // With the JSON on standard error already, it says why itself.
+        if (!parser.isSet(json) || report != stderr)
+            print(stderr, QString("Nothing to lift %1: %2. --force lifts it anyway.").arg(where, why));
+        return nothingFound;
+    }
+    if (chosen < 0)
+        chosen = masks.best();
+    const QImage alpha = segment::alpha(masks, chosen);
+    const QRect bounds = segment::bounds(alpha);
+    if (bounds.isEmpty()) {
+        print(stderr, "Nothing to lift: the model found no subject there.");
+        return nothingFound;
+    }
+    // A single point on a word, as a press on one: a scrap of text is no subject.
+    if (decision.picked && pointed && !parser.isSet(force) && segment::scrapOfText(image, bounds)) {
+        const QString why("it's a scrap of text");
+        if (parser.isSet(json))
+            print(report, QJsonObject{{"lifted", false}, {"reason", why}, {"scores", scores(masks)},
+                                      {"candidates", candidates(masks)}});
+        if (!parser.isSet(json) || report != stderr)
+            print(stderr, QString("Nothing to lift at %1,%2: %3. --force lifts it anyway.")
+                              .arg(points.first().at.x()).arg(points.first().at.y()).arg(why));
+        return nothingFound;
+    }
+    const QRect crop = parser.isSet(noCrop) ? image.rect() : bounds;
+    const QImage lifted = segment::cutout(image, alpha, crop);
+    image = QImage();
+    qCDebug(timing, "cut out in %lld ms from the start", clock.elapsed());
+    if (toOutput) {
+        // A reader that has gone (a closed pipe) is a write that fails, said
+        // in a line, rather than a signal that ends omalift without a word.
+        std::signal(SIGPIPE, SIG_IGN);
+        QFile standardOutput;
+        if (!standardOutput.open(stdout, QIODevice::WriteOnly) || !writeAll(standardOutput, png(lifted)))
+            return fail("Could not write the PNG to standard output: " + oneLine(standardOutput.errorString()));
+    } else if (!writePng(lifted, out, &error)) {
+        return fail("Could not write " + out + ": " + oneLine(error));
+    }
+    qCDebug(timing, "written in %lld ms from the start", clock.elapsed());
+
+    if (parser.isSet(json)) {
+        QJsonObject answer{{"lifted", true},
+                           {"output", out},
+                           {"width", lifted.width()},
+                           {"height", lifted.height()},
+                           {"subject", QJsonObject{{"x", bounds.x()}, {"y", bounds.y()},
+                                                   {"width", bounds.width()}, {"height", bounds.height()}}},
+                           {"candidate", chosen},
+                           {"score", double(masks.scores[chosen])},
+                           {"scores", scores(masks)},
+                           {"candidates", candidates(masks)}};
+        if (boxed)
+            answer.insert("box", boxJson(*boxed));
+        print(report, answer);
+    } else {
+        print(report, QString("Wrote %1 (%2x%3 from %4,%5, candidate %6, score %7)")
+                          .arg(out).arg(lifted.width()).arg(lifted.height()).arg(crop.x()).arg(crop.y())
+                          .arg(chosen).arg(masks.scores[chosen], 0, 'f', 2));
+    }
+    return done;
+}
+
+}  // namespace cli

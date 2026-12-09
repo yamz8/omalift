@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.21)
+project(omalift LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Qt Core and Gui only, for QImage: no Quick, no QML, no window.
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Test)
+
+# Everything but main.cpp, shared by the command and the tests, so each source
+# compiles once and a new file in src/ needs no line here.
+file(GLOB omalift_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
+list(REMOVE_ITEM omalift_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
+add_library(omalift_core STATIC ${omalift_sources})
+target_include_directories(omalift_core PUBLIC src)
+target_link_libraries(omalift_core PUBLIC Qt6::Core Qt6::Gui)
+target_compile_options(omalift_core PUBLIC -Wall -Wextra)
+
+# MobileSAM runs through onnxruntime, which not every architecture packages
+# yet. OMALIFT_ONNX picks: AUTO (the default) uses it when it's found, ON
+# fails the configure without it, OFF leaves it out. Without it omalift
+# builds, its pick and gate are tested, and it says it can't lift and why.
+set(OMALIFT_ONNX AUTO CACHE STRING "Lift subjects with onnxruntime: AUTO, ON or OFF")
+set_property(CACHE OMALIFT_ONNX PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${OMALIFT_ONNX}" omalift_onnx_choice)
+if(NOT omalift_onnx_choice MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR "OMALIFT_ONNX is AUTO, ON or OFF, not ${OMALIFT_ONNX}")
+endif()
+set(omalift_onnx 0)
+if(omalift_onnx_choice STREQUAL "ON")
+  find_package(onnxruntime REQUIRED)
+elseif(omalift_onnx_choice STREQUAL "AUTO")
+  find_package(onnxruntime QUIET)
+endif()
+if(onnxruntime_FOUND AND NOT omalift_onnx_choice STREQUAL "OFF")
+  set(omalift_onnx 1)
+  target_compile_definitions(omalift_core PUBLIC OMALIFT_ONNX)
+  target_link_libraries(omalift_core PUBLIC onnxruntime::onnxruntime)
+  message(STATUS "Lifting subjects: onnxruntime ${onnxruntime_VERSION}")
+else()
+  message(STATUS "Lifting subjects: off (onnxruntime not found, or OMALIFT_ONNX=OFF)")
+endif()
+
+add_executable(omalift src/main.cpp)
+target_link_libraries(omalift PRIVATE omalift_core)
+
+enable_testing()
+add_executable(omalift_tests tests/omalift_tests.cpp)
+target_link_libraries(omalift_tests PRIVATE omalift_core Qt6::Test)
+add_test(NAME omalift_tests COMMAND omalift_tests)
+
+# The command is tested as a script uses it: the built binary, no display.
+add_test(NAME cli_tests
+  COMMAND python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p "test_*.py")
+set_tests_properties(cli_tests PROPERTIES ENVIRONMENT "OMALIFT=$<TARGET_FILE:omalift>;OMALIFT_ONNX=${omalift_onnx}")
+
+include(GNUInstallDirs)
+install(TARGETS omalift RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/omalift)

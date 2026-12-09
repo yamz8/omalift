@@ -1,0 +1,41 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    # omalift ships as an Arch package built against Arch's Qt, so it's tested there.
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for the checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+
+      - name: Install the dependencies
+        # The same list as packaging/PKGBUILD.proposed's depends, makedepends and checkdepends; once the package is in omarchy-pkgs, its PKGBUILD can be read here instead.
+        run: pacman -S --noconfirm --needed base-devel cmake qt6-base onnxruntime-cpu python
+
+      - name: Set up an ordinary user
+        # Root can write anywhere, so the tests about outputs that can't be written need an ordinary user.
+        run: |
+          useradd -m tester
+          chown -R tester .
+
+      - name: Build
+        run: su tester -c bin/build
+
+      - name: Test
+        # No model is installed here, so the tests that run it are skipped and say so (README.md, Building).
+        run: su tester -c bin/test

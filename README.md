@@ -1,0 +1,85 @@
+# omalift
+
+Lifts the subject out of a picture onto transparency, as a PNG cropped to it: the person, the animal or the thing the picture was taken of, without its background. It is a command, not an app, made for scripts such as Omarchy's Capture > Subject, which runs it on a screenshot of a region it has saved and puts the result on the clipboard.
+
+```bash
+omalift photo.jpg                                  # photo-cutout.png here
+grim -g "$(slurp)" - | omalift - -o - | wl-copy --type image/png
+omalift photo.jpg --box 1200,300,1400,2200 -o person.png
+omalift photo.jpg --at 1820,2420 --exclude 2890,1030 -o cat.png --json
+```
+
+With no box and no point, the picture itself is taken as drawn round the subject, as a region dragged round something on screen is. A picture of background alone (grass, sky, a wall) lifts nothing.
+
+## Usage
+
+```text
+omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]...
+        [--candidate n] [--no-crop] [--force] [--json]
+```
+
+- `<file>` is the picture; `-` reads it from standard input. It is read upright, by its EXIF orientation.
+- `-o` is the PNG to write: `<name>-cutout.png` in the working directory by default (`cutout.png` for standard input), or `-` for standard output. A file is written whole or not at all (a new file beside it, renamed over it), and never over the picture, by any name: a link to it or a path through a linked folder is refused. That it can be written is checked before the model runs. Something that exists and isn't a file, such as `/dev/null` or a FIFO, is written to directly. The PNG is 8 bits a channel: a 16-bit picture's cutout is brought down to 8.
+- `--box x,y,w,h` is a box round the subject, in the picture's pixels from the top left; drawn with some room round the subject is best. What's lifted must lie mostly inside it.
+- `--at x,y` is a point on the subject, `--exclude x,y` one on what isn't part of it; repeat either. They can go with a box.
+- `--candidate n` takes another of the model's three readings (0 a part, 1 the thing, 2 the thing and more) instead of the one picked. Without `--at` it is still held to the gate below.
+- `--no-crop` keeps the picture's whole size, transparent round the subject.
+- `--force` lifts what the model found even when it isn't sure it's a subject.
+- `--json` says what was lifted: `lifted` (true), `output`, the PNG's `width` and `height`, `subject` (its box in the picture), `box` (the box used, if any), the `candidate`, its `score`, all three `scores`, and each candidate's measures (`score`, `area`, `border`, `sides`, `stability`, `whole`, `held`, `inside`, `confident`). When nothing is found it says so the same way: `lifted` false, the `reason`, the `box`, the `scores` and the `candidates`. With `-o -` it goes to standard error, so standard output carries the PNG alone.
+
+Exit status:
+
+| Code | Meaning |
+|---|---|
+| 0 | It lifted something. |
+| 1 | Nothing found: the picture, or the box, holds only background (or what the model reads there isn't a subject it's sure of). One line on standard error says which rule refused it. |
+| 2 | The command line can't be used: an unknown option, a malformed point or box, `-o ""`, a point or box outside the picture (checked from the file's header before anything else, so a missing model doesn't hide it), or an output that is the picture itself. The usage follows. |
+| 3 | It couldn't run: the model isn't installed, the build has no onnxruntime, the picture can't be read, the output can't be written, or the model failed. One line on standard error says which. |
+
+A script shows "no subject" only on 1; on 3 the problem is omalift's or the system's, not the picture's.
+
+## How it decides
+
+MobileSAM reads the picture once (its encoder) and turns a box or points into three readings of what's there (its decoder). Which reading is the subject, and whether there is a subject at all, follow Omaview's rules, from the same code (`src/segment.{h,cpp}` is Omaview's):
+
+- A reading can be the subject only if the model is near sure of it (a score of 0.75 or more), it is in one piece, it holds every point, and with a box it lies at least nine tenths inside the box. Of those, the one the model scores highest wins, and a larger one holding it and scoring nearly as well wins over it: the person over their jacket.
+- It lifts only if a rim just inside the box (a twentieth of its width and height deep) is less than 35% filled by the subject: background runs into the rim all round, a subject with room round it hardly touches it. The reading the model itself scores highest must pass too, so background it reads first beside a clean scrap is still background.
+- Points on the subject (`--at`) are the caller's own say. One point alone, with no box, is held to the rules above as a press is; several, or one with `--candidate`, are taken as given. Without `--at` (the whole picture, or a box, even with `--candidate` or `--exclude`), the rules always apply; only `--force` lifts what they refuse.
+- With no box and no point, the box is the picture inset by a twentieth on every side, and if that finds no subject, by a tenth. A box on the picture's own edge would put the rim on the frame, where a region dragged with room round its subject has background all round, and SAM reads the whole region as the thing; inset, the rim falls on that room instead. And since a region dragged tight may cut the subject off along one side (feet, a tail), the fullest side of the rim doesn't count, only the other three.
+
+Regions cut as a screen shows them (each picture fitted to 1920×1080), round 13 subjects with 2%, 10% and 25% of their size to spare, and of background alone:
+
+| Inset | Subjects lifted (of 39) | Background refused (of 5) |
+|---|---|---|
+| none | 8 passed the gate | 5 |
+| a twentieth, fullest side left out | 38 (a salmon in spray, loosely framed, refused) | 5 (road, sky, grass, snow, water) |
+| a twelfth, fullest side left out | 38 (a tabby cat framed tight refused) | 5, but grass and road with their own readings passing the rim |
+| a twentieth, then a tenth when that finds nothing (now) | 39 | 5 |
+
+The second try is for a region whose frame, a twentieth in, the model reads as the thing itself. A box that close to a picture's edge is ambiguous to SAM: on a red square on grey turned a quarter (500×600), all three readings at a twentieth in were the grey round the square or everything, while a tenth in found the square; the salmon framed loosely and the Girl with a Pearl Earring, whose highest-scored reading a twentieth in is the dark backdrop, lift the same way. Only the decoder runs again, a tenth of a second.
+
+Some pictures are refused with no prompt, rightly by these rules: in Earthrise the Earth is about 3% of the picture, and boxed round the whole frame the model reads the Moon's surface (which runs off the bottom and out of the box) or the black sky (score 0.74), never the Earth. A box or a point round the thing meant is what that picture needs.
+Loosely framed, SAM can take in what stands beside the subject: a Beatle with the car behind him, or with a stretch of the crossing; a teddy with scraps of the kitten beside it. That is the model's reading; the pick doesn't second-guess it.
+
+## The model
+
+omalift needs onnxruntime, and MobileSAM's two ONNX files, `vision_encoder.onnx` (fp32) and `prompt_encoder_mask_decoder.onnx`, from [`HRusby/mobilesam-onnx`](https://huggingface.co/HRusby/mobilesam-onnx). It looks for them in `omalift/models/mobilesam/` under `$XDG_DATA_HOME` (`~/.local/share`), then under each of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`); failing those, in Omaview's `omaview/models/mobilesam/` in the same order, so one copy serves both. It never downloads them. Without them it exits 1 and says where they belong.
+
+## Speed
+
+On a 2015 laptop (Intel i5-6200U, two cores), from the command starting to the PNG written, five runs each:
+
+| Region | Wall time | Picture read | Encoder opened | Encoder run | Decoder opened (alongside) | Decode, cut, write |
+|---|---|---|---|---|---|---|
+| 600×500 | 1.92–1.95 s | 11 ms | 280 ms | 1.44 s | 205 ms | 170 ms |
+| 1600×1200 | 2.12–2.16 s | 60 ms | 280 ms | 1.44 s | 210 ms | 320 ms |
+
+The encoder's run is most of it, and doesn't depend on the region's size: the model always sees a 1024 pixel square. The decoder opens on a second thread while the encoder runs, which took about 90 ms off. Everything is read and opened afresh each run: there's no daemon and no cache.
+
+Run from a script that freezes the screen while a region is chosen (`hyprpicker -z`), unfreeze it before omalift starts: the frozen overlay redraws continuously and takes enough of a two-core machine to double omalift's time.
+
+## Building
+
+Qt 6 Core and Gui (`qt6-base`), `onnxruntime` (`onnxruntime-cpu`), `cmake`, and `python` for the tests, which make their own pictures. `bin/build` builds into `build/`; `bin/test` builds and runs the tests: the pick and gate rules, the core count, and the command as a script uses it. The tests that run the model itself run only where it is installed, and show as skipped elsewhere: without it, 5 of the 9 command tests are skipped, and that includes CI, which has no model (none is packaged, and the one in use is a third party's conversion), so CI checks the command line, the exit codes for usage and a missing model, and the rules on made-up readings, not lifting itself. The CMake option `OMALIFT_ONNX` is `AUTO` (use onnxruntime when it's found), `ON` or `OFF`; built without it (onnxruntime isn't packaged for ARM yet), omalift says it can't lift and why. `cmake --install build --prefix ~/.local` installs it for one user.
+
+omalift has no window and needs no display: it runs as a `QCoreApplication`.
