@@ -107,6 +107,11 @@ class CommandLineTests(unittest.TestCase):
             # Off the picture is the command line's fault, model or none.
             ((self.region, "--box", "500,400,200,200"), b"isn't inside the picture, which is 600x500"),
             ((self.region, "--at", "700,10"), b"outside the picture"),
+            # Saving a reading only reads: a prompt or an output is for --reading.
+            ((self.region, "--save-reading", "r", "--at", "1,1"), b"--save-reading only reads the picture"),
+            ((self.region, "--save-reading", "r", "--reading", "r"), b"--save-reading only reads the picture"),
+            ((self.region, "--save-reading", "-"), b"Save the reading where?"),
+            ((self.region, "--reading", ""), b"Which reading?"),
         ]
         for arguments, message in cases:
             result = run(*arguments, home=self.home)
@@ -253,6 +258,68 @@ class CommandLineTests(unittest.TestCase):
         pointed = run(self.region, "--at", "300,250", "-o", out, home=self.home, data=installed_model())
         self.assertEqual(pointed.returncode, 0, pointed.stderr)
         self.assertIn(b"Wrote " + out.encode(), pointed.stdout)
+
+    @unittest.skipUnless(ONNX and installed_model(),
+                         "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")
+    def test_a_saved_reading(self):
+        # Read once, lift from it with the decoder alone: the same answer,
+        # byte for byte, as reading the picture again.
+        reading = os.path.join(self.home, "region.reading")
+        saved = run(self.region, "--save-reading", reading, home=self.home, data=installed_model())
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertTrue(os.path.isfile(reading))
+        for arguments in (("--at", "300,250", "--json"), ("--json",), ("--box", "100,50,400,400", "--json")):
+            fresh = run(self.region, "-o", "-", *arguments, home=self.home, data=installed_model())
+            again = run(self.region, "-o", "-", *arguments, "--reading", reading, home=self.home,
+                        data=installed_model())
+            self.assertEqual(fresh.returncode, 0, fresh.stderr)
+            self.assertEqual((fresh.returncode, fresh.stdout, fresh.stderr),
+                             (again.returncode, again.stdout, again.stderr), arguments)
+        # A reading that isn't this picture's, or is cut short, or isn't one:
+        # it couldn't run (3), and says why in a line; never a lift.
+        with open(reading, "rb") as file:
+            whole = file.read()
+        short = os.path.join(self.home, "short.reading")
+        with open(short, "wb") as file:
+            file.write(whole[:-100])
+        for picture, given, message in ((self.upright, reading, b"it is of another picture"),
+                                        (self.region, short, b"it is cut short"),
+                                        (self.region, self.plain, b"it isn't an omalift reading")):
+            result = run(picture, "-o", "-", "--at", "300,250", "--reading", given, home=self.home,
+                         data=installed_model())
+            self.assertEqual(result.returncode, 3, message)
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(message, result.stderr)
+            self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
+        # Nor a reading made by another model: the same files, installed again.
+        other = os.path.join(self.home, "other")
+        models = os.path.join(other, "omalift", "models", "mobilesam")
+        os.makedirs(models, exist_ok=True)
+        for root in (os.path.join(installed_model(), folder, "models", "mobilesam") for folder in ("omalift", "omaview")):
+            if os.path.isdir(root) and not os.listdir(models):
+                for name in os.listdir(root):
+                    with open(os.path.join(root, name), "rb") as source, open(os.path.join(models, name), "wb") as copy:
+                        copy.write(source.read())
+        result = run(self.region, "-o", "-", "--at", "300,250", "--reading", reading, home=self.home, data=other)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(b"another model", result.stderr)
+
+    @unittest.skipUnless(ONNX and installed_model(),
+                         "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")
+    def test_a_reading_stopped_leaves_nothing(self):
+        # Killed while it reads, as a viewer does when the picture changes:
+        # no reading, and nothing half-written beside it.
+        folder = os.path.join(self.home, "stopped")
+        os.makedirs(folder, exist_ok=True)
+        environment = dict(os.environ, HOME=self.home, XDG_DATA_DIRS=installed_model(),
+                           XDG_DATA_HOME=os.path.join(self.home, "data"))
+        process = subprocess.Popen([os.path.abspath(OMALIFT), self.region, "--save-reading",
+                                    os.path.join(folder, "r.reading")], env=environment,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+        process.kill()
+        process.wait(timeout=10)
+        self.assertEqual(os.listdir(folder), [])
 
 
 if __name__ == "__main__":

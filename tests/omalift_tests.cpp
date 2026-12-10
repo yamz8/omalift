@@ -8,6 +8,7 @@
 #include <functional>
 
 #include "cli.h"
+#include "reading.h"
 #include "segment.h"
 
 namespace {
@@ -251,6 +252,43 @@ private slots:
         // No topology to read: each allowed CPU is a core.
         QCOMPARE(segment::physicalCores(sys.filePath("none"), {0, 1, 2}), 3);
         QVERIFY(segment::availableCores() >= 1);
+    }
+
+    void readingRoundTripsAndRefusesWhatIsntItsOwn() {
+        segment::Embedding embedding;
+        embedding.geometry = segment::Geometry::of(QSize(1500, 1000));
+        for (std::vector<float> *floats : {&embedding.image, &embedding.positional}) {
+            floats->resize(segment::embeddingSize);
+            for (size_t i = 0; i < floats->size(); ++i)
+                (*floats)[i] = float(i % 977) * (floats == &embedding.image ? 0.5f : -0.25f);
+        }
+        const QByteArray picture = reading::pictureIdentity("the picture's bytes");
+        const QByteArray model = QByteArray("sixteen bytes!!!");
+        const QByteArray bytes = reading::encode(embedding, picture, model);
+        QString error;
+        const segment::Embedding back = reading::decode(bytes, picture, model, &error);
+        QVERIFY2(back.valid(), qPrintable(error));
+        QCOMPARE(back.geometry.picture, QSize(1500, 1000));
+        QCOMPARE(back.geometry.scaled, embedding.geometry.scaled);
+        QVERIFY(back.image == embedding.image);
+        QVERIFY(back.positional == embedding.positional);
+
+        // Each way a reading isn't this picture's, this model's, or whole:
+        // refused, saying which, never a reading of something else.
+        auto refused = [&](const QByteArray &given, const QByteArray &forPicture, const QByteArray &forModel) {
+            QString why;
+            const bool valid = reading::decode(given, forPicture, forModel, &why).valid();
+            return valid ? QString() : why;
+        };
+        QCOMPARE(refused(bytes, reading::pictureIdentity("another picture"), model), QString("it is of another picture"));
+        QVERIFY(refused(bytes, picture, QByteArray("another model!!!")).contains("another model"));
+        QCOMPARE(refused(bytes.left(bytes.size() - 4), picture, model), QString("it is cut short"));
+        QCOMPARE(refused(bytes.left(40), picture, model), QString("it is cut short"));
+        QCOMPARE(refused(bytes + "x", picture, model), QString("it is too long"));
+        QCOMPARE(refused(QByteArray(8 + 4, 'x') + bytes.mid(12), picture, model), QString("it isn't an omalift reading"));
+        QByteArray newer = bytes;
+        newer[8] = char(reading::version + 1);
+        QVERIFY(refused(newer, picture, model).contains("version 2"));
     }
 };
 

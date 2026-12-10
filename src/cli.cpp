@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <algorithm>
 #include <cmath>
 #include <csignal>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <thread>
 
+#include "reading.h"
 #include "segment.h"
 
 namespace cli {
@@ -28,7 +30,8 @@ Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
 
 constexpr const char *usageLine =
     "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
-    "[--candidate n] [--no-crop] [--force] [--json]";
+    "[--candidate n] [--no-crop] [--force] [--json] [--reading <file>]\n"
+    "       omalift <file|-> --save-reading <file>";
 
 // A cutout is a picture's worth of pixels at most: zlib's default effort
 // takes seconds over a large one for about a tenth smaller a file.
@@ -100,13 +103,25 @@ QImage read(QIODevice *device, QString *error) {
 
 // The size the picture will be read at, upright, from its header alone; or
 // invalid when the header doesn't say.
-QSize uprightSize(const QString &path) {
-    QImageReader reader(path);
+QSize uprightSize(QImageReader &reader) {
     reader.setAutoTransform(true);
     QSize size = reader.size();
     if (size.isValid() && (reader.transformation() & QImageIOHandler::TransformationRotate90))
         size.transpose();
     return size;
+}
+
+QSize uprightSize(const QString &path) {
+    QImageReader reader(path);
+    return uprightSize(reader);
+}
+
+QSize uprightSize(const QByteArray &bytes) {
+    QBuffer buffer;
+    buffer.setData(bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    return uprightSize(reader);
 }
 
 // An output that's there but isn't a file or a folder (/dev/null, a FIFO, a
@@ -142,7 +157,7 @@ QByteArray png(const QImage &image) {
     return bytes;
 }
 
-bool writeAll(QFile &file, const QByteArray &bytes) { return file.write(bytes) == bytes.size() && file.flush(); }
+bool writeAll(QFileDevice &file, const QByteArray &bytes) { return file.write(bytes) == bytes.size() && file.flush(); }
 
 bool writePng(const QImage &image, const QString &path, QString *error) {
     if (special(path)) {
@@ -231,15 +246,25 @@ int run(const QStringList &arguments) {
     const QCommandLineOption noCrop("no-crop", "Keep the picture's whole size instead of cropping to the subject.");
     const QCommandLineOption force("force", "Lift it even when the model isn't sure it's a subject.");
     const QCommandLineOption json("json", "Say what was lifted as JSON.");
-    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &force, &json})
+    const QCommandLineOption saveReading("save-reading",
+                                         "Only read the picture (the slow part) and save that reading to a file, "
+                                         "for --reading.",
+                                         "file");
+    const QCommandLineOption fromReading("reading",
+                                         "Lift with a reading --save-reading saved of the same picture, without "
+                                         "reading it again.",
+                                         "file");
+    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &force,
+                                             &json, &saveReading, &fromReading})
         parser.addOption(*option);
     if (!parser.parse(QStringList{"omalift"} + arguments))
         return wrong(parser.errorText());
     if (parser.isSet(help)) {
         fprintf(stdout, "%s", qPrintable(parser.helpText()));
-        print(stdout, "\nExit status: 0 lifted; 1 nothing found, only background; 2 a command line it can't "
-                      "use; 3 couldn't run (no model, a picture it can't read, an output it can't write). On 1 "
-                      "and 3, one line on standard error says why.");
+        print(stdout, "\nExit status: 0 lifted (or read, with --save-reading); 1 nothing found, only background; 2 a "
+                      "command line it can't use; 3 couldn't run (no model, a picture it can't read, an output it "
+                      "can't write, a reading that isn't of this picture or model). On 1 and 3, one line on "
+                      "standard error says why.");
         return done;
     }
     const QStringList files = parser.positionalArguments();
@@ -247,6 +272,19 @@ int run(const QStringList &arguments) {
         return wrong(files.isEmpty() ? "Which picture?" : "One picture at a time: " + files.join(' '));
     const QString path = files.first();
     const bool fromInput = path == "-";
+    const bool saving = parser.isSet(saveReading);
+    const bool reused = parser.isSet(fromReading);
+
+    if (saving) {
+        for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &force,
+                                                 &json, &fromReading})
+            if (parser.isSet(*option))
+                return wrong("--save-reading only reads the picture: lift from what it saves with --reading.");
+        if (parser.value(saveReading).isEmpty() || parser.value(saveReading) == "-")
+            return wrong("Save the reading where? --save-reading takes a file.");
+    }
+    if (reused && parser.value(fromReading).isEmpty())
+        return wrong("Which reading? --reading takes the file --save-reading wrote.");
 
     QList<segment::Point> points;
     for (const auto &[option, include] : {std::pair{&at, true}, std::pair{&exclude, false}})
@@ -273,12 +311,13 @@ int run(const QStringList &arguments) {
     }
     if (parser.isSet(output) && parser.value(output).isEmpty())
         return wrong("Write where? -o takes a file, or - for standard output.");
-    const bool toOutput = parser.value(output) == "-";
-    const QString out = toOutput ? QString("-")
-                                 : QFileInfo(parser.isSet(output) ? parser.value(output)
-                                             : fromInput          ? QString("cutout.png")
-                                                                  : QFileInfo(path).completeBaseName() + "-cutout.png")
-                                       .absoluteFilePath();
+    const bool toOutput = !saving && parser.value(output) == "-";
+    const QString out = saving   ? QFileInfo(parser.value(saveReading)).absoluteFilePath()
+                        : toOutput ? QString("-")
+                                   : QFileInfo(parser.isSet(output) ? parser.value(output)
+                                               : fromInput          ? QString("cutout.png")
+                                                                    : QFileInfo(path).completeBaseName() + "-cutout.png")
+                                         .absoluteFilePath();
     // The same file by any name: a link to the picture, or the picture
     // through a linked folder. An output not there yet is its folder's real
     // path and its own name; a picture not there is never matched.
@@ -311,49 +350,121 @@ int run(const QStringList &arguments) {
 
     QString error;
     QImage image;
+    // The picture's own bytes, when a reading is saved or used: what ties
+    // the reading to it.
+    QByteArray bytes;
     if (fromInput) {
         QFile input;
         if (!input.open(stdin, QIODevice::ReadOnly))
             return fail("Could not read standard input: " + input.errorString());
-        QByteArray bytes = input.readAll();
+        bytes = input.readAll();
         if (bytes.isEmpty())
             return fail("Could not read a picture from standard input: nothing came in.");
-        QBuffer buffer(&bytes);
-        buffer.open(QIODevice::ReadOnly);
-        image = read(&buffer, &error);
-        if (image.isNull())
-            return fail("Could not read a picture from standard input: " + oneLine(error));
     } else {
-        QFile file(path);
         if (!QFileInfo(path).isFile())
             return fail("No such file: " + path);
-        if (!file.open(QIODevice::ReadOnly))
-            return fail("Could not read " + path + ": " + file.errorString());
-        image = read(&file, &error);
-        if (image.isNull())
-            return fail("Could not read " + path + ": " + oneLine(error));
+        if (saving || reused) {
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly))
+                return fail("Could not read " + path + ": " + file.errorString());
+            bytes = file.readAll();
+        }
     }
-    qCDebug(timing, "picture read in %lld ms", clock.elapsed());
-    if (const QString problem = outside(image.size(), points, boxed); !problem.isEmpty())
+    // The picture's pixels: read at once, unless a reading means only the
+    // cutout and a scrap of text's test need them, and then only then.
+    auto readPicture = [&]() -> bool {
+        if (!image.isNull())
+            return true;
+        if (fromInput) {
+            QBuffer buffer(&bytes);
+            buffer.open(QIODevice::ReadOnly);
+            image = read(&buffer, &error);
+            if (image.isNull())
+                error = "Could not read a picture from standard input: " + oneLine(error);
+        } else {
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly)) {
+                error = "Could not read " + path + ": " + file.errorString();
+                return false;
+            }
+            image = read(&file, &error);
+            if (image.isNull())
+                error = "Could not read " + path + ": " + oneLine(error);
+        }
+        qCDebug(timing, "picture read in %lld ms from the start", clock.elapsed());
+        return !image.isNull();
+    };
+
+    segment::Segmenter segmenter;
+    segment::Embedding embedding;
+    QSize size;
+    if (reused) {
+        // The decoder opens (most of a lift from a reading) while the
+        // reading is loaded and checked.
+        segment::Error decoderProblem;
+        std::thread decoderOpening([&] { decoderProblem = segmenter.openDecoder(); });
+        const auto opened = qScopeGuard([&] {
+            if (decoderOpening.joinable())
+                decoderOpening.join();
+        });
+        QFile file(parser.value(fromReading));
+        if (!file.open(QIODevice::ReadOnly))
+            return fail("Could not read the reading " + parser.value(fromReading) + ": " + file.errorString());
+        const QByteArray saved = file.readAll();
+        embedding = reading::decode(saved, reading::pictureIdentity(bytes), reading::modelIdentity(), &error);
+        if (!embedding.valid())
+            return fail("Can't lift from the reading " + parser.value(fromReading) + ": " + error + ".");
+        size = uprightSize(bytes);
+        if (!size.isValid()) {
+            if (!readPicture())
+                return fail(error);
+            size = image.size();
+        }
+        if (size != embedding.geometry.picture)
+            return fail("Can't lift from the reading " + parser.value(fromReading) + ": it is of another picture.");
+        qCDebug(timing, "reading loaded in %lld ms from the start", clock.elapsed());
+        decoderOpening.join();
+        if (decoderProblem)
+            return fail(oneLine(decoderProblem.detail));
+        qCDebug(timing, "decoder open in %lld ms from the start", clock.elapsed());
+    } else {
+        if (!readPicture())
+            return fail(error);
+        size = image.size();
+        if (saving) {
+            if (const segment::Error problem = segmenter.encode(image, &embedding))
+                return fail(oneLine(problem.detail));
+            qCDebug(timing, "read in %lld ms from the start", clock.elapsed());
+            QSaveFile file(out);
+            file.setDirectWriteFallback(false);
+            const QByteArray saved =
+                reading::encode(embedding, reading::pictureIdentity(bytes), reading::modelIdentity());
+            if (!file.open(QIODevice::WriteOnly) || !writeAll(file, saved) || !file.commit())
+                return fail("Could not write " + out + ": " + oneLine(file.errorString()));
+            print(stdout, QString("Wrote %1 (the reading of a %2x%3 picture)").arg(out).arg(size.width()).arg(size.height()));
+            return done;
+        }
+    }
+    if (const QString problem = outside(size, points, boxed); !problem.isEmpty())
         return wrong(problem);
     // Neither box nor point: the picture was taken round the subject, as a
     // screenshot of a region is, so the whole of it is the box.
     const bool whole = !boxed && points.isEmpty();
 
-    segment::Segmenter segmenter;
-    // The decoder opens (about an eighth of a second) while the encoder reads.
-    segment::Error decoderProblem;
-    std::thread decoderOpening([&] { decoderProblem = segmenter.openDecoder(); });
-    segment::Embedding embedding;
-    const segment::Error encodeProblem = segmenter.encode(image, &embedding);
-    decoderOpening.join();
-    if (encodeProblem)
-        return fail(oneLine(encodeProblem.detail));
-    if (decoderProblem)
-        return fail(oneLine(decoderProblem.detail));
-    qCDebug(timing, "read in %lld ms from the start", clock.elapsed());
-    // One picture, one decode: the encoder's memory can go now.
-    segmenter.releaseEncoder();
+    if (!reused) {
+        // The decoder opens (about an eighth of a second) while the encoder reads.
+        segment::Error decoderProblem;
+        std::thread decoderOpening([&] { decoderProblem = segmenter.openDecoder(); });
+        const segment::Error encodeProblem = segmenter.encode(image, &embedding);
+        decoderOpening.join();
+        if (encodeProblem)
+            return fail(oneLine(encodeProblem.detail));
+        if (decoderProblem)
+            return fail(oneLine(decoderProblem.detail));
+        qCDebug(timing, "read in %lld ms from the start", clock.elapsed());
+        // One picture, one decode: the encoder's memory can go now.
+        segmenter.releaseEncoder();
+    }
     // One point picks the whole subject under it (segment::pick), and on
     // background, or on what the model isn't sure of, lifts nothing. A box,
     // or the whole picture, does the same within it, with or without points,
@@ -368,7 +479,7 @@ int run(const QStringList &arguments) {
                                        : QList<double>{0};
     for (double inset : insets) {
         if (whole)
-            boxed = segment::framedBox(image.size(), inset);
+            boxed = segment::framedBox(size, inset);
         if (const segment::Error problem = segmenter.decode(embedding, points, &masks, boxed.value_or(QRectF())))
             return fail(oneLine(problem.detail));
         masks.framed = whole;
@@ -376,6 +487,7 @@ int run(const QStringList &arguments) {
         if (decision.lifts)
             break;
     }
+    qCDebug(timing, "decoded in %lld ms from the start", clock.elapsed());
     chosen = decision.reading;
     if (!decision.lifts && !parser.isSet(force)) {
         const QString where = whole  ? QString("in the picture")
@@ -402,18 +514,29 @@ int run(const QStringList &arguments) {
         print(stderr, "Nothing to lift: the model found no subject there.");
         return nothingFound;
     }
-    // A single point on a word, as a press on one: a scrap of text is no subject.
-    if (decision.picked && pointed && !parser.isSet(force) && segment::scrapOfText(image, bounds)) {
-        const QString why("it's a scrap of text");
-        if (parser.isSet(json))
-            print(report, QJsonObject{{"lifted", false}, {"reason", why}, {"scores", scores(masks)},
-                                      {"candidates", candidates(masks)}});
-        if (!parser.isSet(json) || report != stderr)
-            print(stderr, QString("Nothing to lift at %1,%2: %3. --force lifts it anyway.")
-                              .arg(points.first().at.x()).arg(points.first().at.y()).arg(why));
-        return nothingFound;
+    qCDebug(timing, "cut in %lld ms from the start", clock.elapsed());
+    // A single point on a word, as a press on one: a scrap of text is no
+    // subject. Only something no taller than a line can be one, so only then
+    // are the picture's pixels needed to tell.
+    if (decision.picked && pointed && !parser.isSet(force) && bounds.height() * 24 <= size.height()) {
+        if (!readPicture())
+            return fail(error);
+        if (segment::scrapOfText(image, bounds)) {
+            const QString why("it's a scrap of text");
+            if (parser.isSet(json))
+                print(report, QJsonObject{{"lifted", false}, {"reason", why}, {"scores", scores(masks)},
+                                          {"candidates", candidates(masks)}});
+            if (!parser.isSet(json) || report != stderr)
+                print(stderr, QString("Nothing to lift at %1,%2: %3. --force lifts it anyway.")
+                                  .arg(points.first().at.x()).arg(points.first().at.y()).arg(why));
+            return nothingFound;
+        }
     }
-    const QRect crop = parser.isSet(noCrop) ? image.rect() : bounds;
+    const QRect crop = parser.isSet(noCrop) ? QRect(QPoint(0, 0), size) : bounds;
+    if (!readPicture())
+        return fail(error);
+    if (image.size() != size)
+        return fail("Can't lift from the reading " + parser.value(fromReading) + ": it is of another picture.");
     const QImage lifted = segment::cutout(image, alpha, crop);
     image = QImage();
     qCDebug(timing, "cut out in %lld ms from the start", clock.elapsed());
