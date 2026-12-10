@@ -15,7 +15,7 @@ With no box and no point, the picture itself is taken as drawn round the subject
 
 ```text
 omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]...
-        [--candidate n] [--no-crop] [--mask] [--force] [--json] [--reading <file>]
+        [--candidate n] [--no-crop] [--mask] [--force] [--json [--outline]] [--reading <file>]
 omalift <file|-> --save-reading <file>
 ```
 
@@ -28,6 +28,7 @@ omalift <file|-> --save-reading <file>
 - `--mask` writes the subject's mask instead of the cutout: an 8-bit grey PNG, white where the subject is, cropped the same way. It is much quicker to make and write than a large picture's cutout, for a program that has the picture already.
 - `--force` lifts what the model found even when it isn't sure it's a subject.
 - `--json` says what was lifted: `lifted` (true), `output`, the PNG's `width` and `height`, `subject` (its box in the picture), `box` (the box used, if any), the `candidate`, its `score`, all three `scores`, and each candidate's measures (`score`, `area`, `border`, `sides`, `stability`, `whole`, `held`, `inside`, `confident`). When nothing is found it says so the same way: `lifted` false, the `reason`, the `box`, the `scores` and the `candidates`. With `-o -` it goes to standard error, so standard output carries the PNG alone.
+- `--outline`, with `--json`, adds the subject's edge as `outline`: closed loops, each a flat list of x, y in the picture's pixels, outer edges clockwise and holes the other way, for a program that draws round what was lifted.
 - `--save-reading <file>` only reads the picture, the slow part (about a second and a half on a laptop), and saves that reading to the file; `--reading <file>` then lifts from it without reading the picture again, so a program that reads a picture ahead of a press lifts in under half a second (see Speed). Everything else is the same with a reading as without, byte for byte. `--save-reading` writes the file whole or not at all: stopped partway, it leaves nothing. To read at low priority, run it so: `chrt --idle 0 omalift photo.jpg --save-reading photo.reading`.
 
 A reading is 8 MB: an 8-byte `OMALIFTR`, a version, the picture's upright width and height, a BLAKE2b-256 hash of the picture's bytes, the installed encoder file's size and modification time, then the encoder's two 256×64×64 arrays of floats, little-endian. One that is of another picture, from another model or version, or cut short is refused (exit 3, saying which), never used.

@@ -31,7 +31,7 @@ Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
 
 constexpr const char *usageLine =
     "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
-    "[--candidate n] [--no-crop] [--mask] [--force] [--json] [--reading <file>]\n"
+    "[--candidate n] [--no-crop] [--mask] [--force] [--json [--outline]] [--reading <file>]\n"
     "       omalift <file|-> --save-reading <file>";
 
 // A cutout is a picture's worth of pixels at most: zlib's default effort
@@ -257,6 +257,8 @@ int run(const QStringList &arguments) {
     const QCommandLineOption mask("mask", "Write the subject's mask, an 8-bit grey PNG, instead of the cutout.");
     const QCommandLineOption force("force", "Lift it even when the model isn't sure it's a subject.");
     const QCommandLineOption json("json", "Say what was lifted as JSON.");
+    const QCommandLineOption outline("outline", "With --json, give the subject's edge as well, as closed loops of "
+                                                "points in the picture's pixels.");
     const QCommandLineOption saveReading("save-reading",
                                          "Only read the picture (the slow part) and save that reading to a file, "
                                          "for --reading.",
@@ -266,7 +268,7 @@ int run(const QStringList &arguments) {
                                          "reading it again.",
                                          "file");
     for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                             &json, &saveReading, &fromReading})
+                                             &json, &outline, &saveReading, &fromReading})
         parser.addOption(*option);
     if (!parser.parse(QStringList{"omalift"} + arguments))
         return wrong(parser.errorText());
@@ -288,12 +290,14 @@ int run(const QStringList &arguments) {
 
     if (saving) {
         for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                                 &json, &fromReading})
+                                                 &json, &outline, &fromReading})
             if (parser.isSet(*option))
                 return wrong("--save-reading only reads the picture: lift from what it saves with --reading.");
         if (parser.value(saveReading).isEmpty() || parser.value(saveReading) == "-")
             return wrong("Save the reading where? --save-reading takes a file.");
     }
+    if (parser.isSet(outline) && !parser.isSet(json))
+        return wrong("--outline is part of the JSON: it goes with --json.");
     if (reused && parser.value(fromReading).isEmpty())
         return wrong("Which reading? --reading takes the file --save-reading wrote.");
 
@@ -519,7 +523,8 @@ int run(const QStringList &arguments) {
     }
     if (chosen < 0)
         chosen = masks.best();
-    const QImage alpha = segment::alpha(masks, chosen);
+    QList<QPolygonF> edge;
+    const QImage alpha = segment::alpha(masks, chosen, parser.isSet(outline) ? &edge : nullptr);
     const QRect bounds = segment::bounds(alpha);
     if (bounds.isEmpty()) {
         print(stderr, "Nothing to lift: the model found no subject there.");
@@ -581,6 +586,18 @@ int run(const QStringList &arguments) {
                            {"candidates", candidates(masks)}};
         if (boxed)
             answer.insert("box", boxJson(*boxed));
+        if (parser.isSet(outline)) {
+            // Each loop flat, x then y, to two places: a loop is hundreds of
+            // points, and a hundredth of a pixel is finer than anything drawn.
+            QJsonArray loops;
+            for (const QPolygonF &loop : edge) {
+                QJsonArray points;
+                for (const QPointF &point : loop)
+                    points << std::round(point.x() * 100) / 100 << std::round(point.y() * 100) / 100;
+                loops.append(points);
+            }
+            answer.insert("outline", loops);
+        }
         print(report, answer);
     } else {
         print(report, QString("Wrote %1 (%2x%3 from %4,%5, candidate %6, score %7)")

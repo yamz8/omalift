@@ -112,6 +112,7 @@ class CommandLineTests(unittest.TestCase):
             ((self.region, "--save-reading", "r", "--reading", "r"), b"--save-reading only reads the picture"),
             ((self.region, "--save-reading", "-"), b"Save the reading where?"),
             ((self.region, "--reading", ""), b"Which reading?"),
+            ((self.region, "--outline"), b"--outline is part of the JSON"),
         ]
         for arguments, message in cases:
             result = run(*arguments, home=self.home)
@@ -275,6 +276,16 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(fresh.returncode, 0, fresh.stderr)
             self.assertEqual((fresh.returncode, fresh.stdout, fresh.stderr),
                              (again.returncode, again.stdout, again.stderr), arguments)
+        # The outline: the subject's edge, round the red box it found.
+        edged = json.loads(run(self.region, "-o", "-", "--at", "300,250", "--json", "--outline", "--reading", reading,
+                               home=self.home, data=installed_model()).stderr)
+        self.assertGreaterEqual(len(edged["outline"]), 1)
+        subject = edged["subject"]
+        for loop in edged["outline"]:
+            self.assertEqual(len(loop) % 2, 0)
+            for x, y in zip(loop[::2], loop[1::2]):
+                self.assertTrue(subject["x"] - 2 <= x <= subject["x"] + subject["width"] + 2, x)
+                self.assertTrue(subject["y"] - 2 <= y <= subject["y"] + subject["height"] + 2, y)
         # The mask: 8-bit grey, the subject's size.
         mask = run(self.region, "-o", "-", "--at", "300,250", "--mask", "--json", "--reading", reading,
                    home=self.home, data=installed_model())
