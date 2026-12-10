@@ -220,6 +220,13 @@ private slots:
         QCOMPARE(segment::modelPath(), QDir(system.filePath(segment::modelDirectory)).absolutePath());
         install(home, segment::modelDirectory);
         QCOMPARE(segment::modelPath(), QDir(home.filePath(segment::modelDirectory)).absolutePath());
+        // A file under the model's name that can't be it (a stub, a page
+        // saved by mistake) is said to be damaged, before any run.
+        if (segment::supported()) {
+            const segment::Error damaged = segment::available();
+            QCOMPARE(damaged.problem, segment::Problem::NoModel);
+            QVERIFY2(damaged.detail.contains("damaged") && damaged.detail.contains("too small"), qPrintable(damaged.detail));
+        }
 #ifdef OMALIFT_ONNX
         QVERIFY(segment::supported());
 #else

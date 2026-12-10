@@ -17,6 +17,7 @@ With no box and no point, the picture itself is taken as drawn round the subject
 omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]...
         [--candidate n] [--no-crop] [--mask] [--force] [--json [--outline]] [--reading <file>]
 omalift <file|-> --save-reading <file>
+omalift --check
 ```
 
 - `<file>` is the picture; `-` reads it from standard input. It is read upright, by its EXIF orientation.
@@ -29,6 +30,7 @@ omalift <file|-> --save-reading <file>
 - `--force` lifts what the model found even when it isn't sure it's a subject.
 - `--json` says what was lifted: `lifted` (true), `output`, the PNG's `width` and `height`, `subject` (its box in the picture), `box` (the box used, if any), the `candidate`, its `score`, all three `scores`, and each candidate's measures (`score`, `area`, `border`, `sides`, `stability`, `whole`, `held`, `inside`, `confident`). When nothing is found it says so the same way: `lifted` false, the `reason`, the `box`, the `scores` and the `candidates`. With `-o -` it goes to standard error, so standard output carries the PNG alone.
 - `--outline`, with `--json`, adds the subject's edge as `outline`: closed loops, each a flat list of x, y in the picture's pixels, outer edges clockwise and holes the other way, for a program that draws round what was lifted.
+- `--check` only says whether lifting can work here, for a program deciding whether to offer it: exit 0 when this omalift was built with onnxruntime and the model's two files are installed and look like it (their size and first byte; nothing is loaded, so it takes a few milliseconds), otherwise 3 with the same line a lift would give. It takes no picture.
 - `--save-reading <file>` only reads the picture, the slow part (about a second and a half on a laptop), and saves that reading to the file; `--reading <file>` then lifts from it without reading the picture again, so a program that reads a picture ahead of a press lifts in under half a second (see Speed). Everything else is the same with a reading as without, byte for byte. `--save-reading` writes the file whole or not at all: stopped partway, it leaves nothing. To read at low priority, run it so: `chrt --idle 0 omalift photo.jpg --save-reading photo.reading`.
 
 A reading is 8 MB: an 8-byte `OMALIFTR`, a version, the picture's upright width and height, a BLAKE2b-256 hash of the picture's bytes, the installed encoder file's size and modification time, then the encoder's two 256×64×64 arrays of floats, little-endian. One that is of another picture, from another model or version, or cut short is refused (exit 3, saying which), never used.
@@ -37,7 +39,7 @@ Exit status:
 
 | Code | Meaning |
 |---|---|
-| 0 | It lifted something, or with `--save-reading`, read the picture. |
+| 0 | It lifted something; with `--save-reading`, read the picture; with `--check`, it can lift. |
 | 1 | Nothing found: the picture, or the box, holds only background (or what the model reads there isn't a subject it's sure of). One line on standard error says which rule refused it. |
 | 2 | The command line can't be used: an unknown option, a malformed point or box, `-o ""`, a point or box outside the picture (checked from the file's header before anything else, so a missing model doesn't hide it), an output that is the picture itself, or `--save-reading` with a prompt or an output. The usage follows. |
 | 3 | It couldn't run: the model isn't installed, the build has no onnxruntime, the picture can't be read, the output can't be written, a reading isn't of this picture or model, or the model failed. One line on standard error says which. |
@@ -108,6 +110,6 @@ Run from a script that freezes the screen while a region is chosen (`hyprpicker 
 
 ## Building
 
-Qt 6 Core and Gui (`qt6-base`), `onnxruntime` (`onnxruntime-cpu`), `cmake`, and `python` for the tests, which make their own pictures. `bin/build` builds into `build/`; `bin/test` builds and runs the tests: the pick and gate rules, the core count, and the command as a script uses it. The tests that run the model itself run only where it is installed, and show as skipped elsewhere: without it, 7 of the 11 command tests are skipped, and that includes CI, which has no model (none is packaged yet), so CI checks the command line, the exit codes for usage and a missing model, and the rules on made-up readings, not lifting itself. The CMake option `OMALIFT_ONNX` is `AUTO` (use onnxruntime when it's found), `ON` or `OFF`; built without it (onnxruntime isn't packaged for ARM yet), omalift says it can't lift and why. `cmake --install build --prefix ~/.local` installs it for one user.
+Qt 6 Core and Gui (`qt6-base`), `onnxruntime` (`onnxruntime-cpu`), `cmake`, and `python` for the tests, which make their own pictures. `bin/build` builds into `build/`; `bin/test` builds and runs the tests: the pick and gate rules, the core count, and the command as a script uses it. The tests that run the model itself run only where it is installed, and show as skipped elsewhere: without it, 7 of the 12 command tests are skipped, and that includes CI, which has no model (none is packaged yet), so CI checks the command line, the exit codes for usage and a missing model, and the rules on made-up readings, not lifting itself. The CMake option `OMALIFT_ONNX` is `AUTO` (use onnxruntime when it's found), `ON` or `OFF`; built without it (onnxruntime isn't packaged for ARM yet), omalift says it can't lift and why. `cmake --install build --prefix ~/.local` installs it for one user.
 
 omalift has no window and needs no display: it runs as a `QCoreApplication`.

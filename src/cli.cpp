@@ -32,7 +32,8 @@ Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
 constexpr const char *usageLine =
     "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
     "[--candidate n] [--no-crop] [--mask] [--force] [--json [--outline]] [--reading <file>]\n"
-    "       omalift <file|-> --save-reading <file>";
+    "       omalift <file|-> --save-reading <file>\n"
+    "       omalift --check";
 
 // A cutout is a picture's worth of pixels at most: zlib's default effort
 // takes seconds over a large one for about a tenth smaller a file.
@@ -267,8 +268,10 @@ int run(const QStringList &arguments) {
                                          "Lift with a reading --save-reading saved of the same picture, without "
                                          "reading it again.",
                                          "file");
+    const QCommandLineOption check("check", "Only say whether lifting can work here: built with onnxruntime and the "
+                                            "model installed. No picture; exit 0, or 3 with why.");
     for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                             &json, &outline, &saveReading, &fromReading})
+                                             &json, &outline, &saveReading, &fromReading, &check})
         parser.addOption(*option);
     if (!parser.parse(QStringList{"omalift"} + arguments))
         return wrong(parser.errorText());
@@ -281,6 +284,15 @@ int run(const QStringList &arguments) {
         return done;
     }
     const QStringList files = parser.positionalArguments();
+    // For a program deciding whether to offer lifting at all: what a run
+    // would say first, without a picture and without opening the model.
+    if (parser.isSet(check)) {
+        if (!files.isEmpty() || parser.optionNames().size() != 1)
+            return wrong("--check takes nothing else: it only says whether lifting can work here.");
+        if (const segment::Error problem = segment::available())
+            return fail(problem.detail);
+        return done;
+    }
     if (files.size() != 1)
         return wrong(files.isEmpty() ? "Which picture?" : "One picture at a time: " + files.join(' '));
     const QString path = files.first();

@@ -113,6 +113,8 @@ class CommandLineTests(unittest.TestCase):
             ((self.region, "--save-reading", "-"), b"Save the reading where?"),
             ((self.region, "--reading", ""), b"Which reading?"),
             ((self.region, "--outline"), b"--outline is part of the JSON"),
+            ((self.region, "--check"), b"--check takes nothing else"),
+            (("--check", "--json"), b"--check takes nothing else"),
         ]
         for arguments, message in cases:
             result = run(*arguments, home=self.home)
@@ -151,6 +153,33 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn(b"isn't installed" if ONNX else b"built without onnxruntime", result.stderr)
             self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.home, "region-cutout.png")))
+
+    def test_check_says_what_a_run_would(self):
+        # No model here: --check fails as a run would, with the same line.
+        check = run("--check", home=self.home)
+        lift = run(self.region, home=self.home)
+        self.assertEqual(check.returncode, 3)
+        self.assertEqual(check.stdout, b"")
+        self.assertEqual(check.stderr, lift.stderr)
+        if not ONNX:
+            return
+        # Files by the model's names that can't be it: damaged, and a run
+        # says so too, before reading any picture.
+        stubs = os.path.join(self.home, "stubs")
+        models = os.path.join(stubs, "omalift", "models", "mobilesam")
+        os.makedirs(models, exist_ok=True)
+        for name in ("vision_encoder.onnx", "prompt_encoder_mask_decoder.onnx"):
+            with open(os.path.join(models, name), "wb") as file:
+                file.write(b"<html>Not found</html>")
+        check = run("--check", home=self.home, data=stubs)
+        lift = run(self.region, home=self.home, data=stubs)
+        self.assertEqual((check.returncode, lift.returncode), (3, 3))
+        self.assertIn(b"damaged", check.stderr)
+        self.assertEqual(check.stderr, lift.stderr)
+        self.assertEqual(check.stderr.count(b"\n"), 1, check.stderr)
+        if installed_model():
+            check = run("--check", home=self.home, data=installed_model())
+            self.assertEqual((check.returncode, check.stdout, check.stderr), (0, b"", b""))
 
     @unittest.skipUnless(ONNX and installed_model(),
                          "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")

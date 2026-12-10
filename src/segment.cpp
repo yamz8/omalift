@@ -349,14 +349,38 @@ QString modelPath() {
     return {};
 }
 
+namespace {
+
+// Whether a model file could be one: the size of a network, not a stub or
+// an error page saved under its name, and opening as an ONNX model's
+// protobuf does, with its IR version (field 1, a varint). Cheap: one short
+// read, so it is asked before every run and by --check.
+QString implausible(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return QString("%1 can't be read: %2").arg(path, file.errorString());
+    if (file.size() < 1024 * 1024)
+        return QString("%1 is too small to be the model (%2 bytes)").arg(path).arg(file.size());
+    char first = 0;
+    if (!file.getChar(&first) || first != 0x08)
+        return QString("%1 isn't an ONNX model").arg(path);
+    return {};
+}
+
+}  // namespace
+
 Error available() {
     if (!supported())
         return {Problem::Unsupported, "This omalift was built without onnxruntime, so it can't lift subjects out of pictures."};
-    if (modelPath().isEmpty())
+    const QString folder = modelPath();
+    if (folder.isEmpty())
         return {Problem::NoModel,
                 QString("The MobileSAM model isn't installed: %1 and %2 belong in ~/.local/share/%3/, "
                         "or /usr/share/%3/ from a package (%3 or %4 under any XDG data directory).")
                     .arg(encoderFile, decoderFile, modelDirectory, omaviewModelDirectory)};
+    for (const char *file : {encoderFile, decoderFile})
+        if (const QString why = implausible(QDir(folder).filePath(file)); !why.isEmpty())
+            return {Problem::NoModel, QString("The MobileSAM model is damaged: %1. Install it again.").arg(why)};
     return {};
 }
 
