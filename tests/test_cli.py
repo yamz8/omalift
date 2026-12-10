@@ -1,6 +1,7 @@
 """omalift as a script uses it: the built binary, no display."""
 
 import json
+import math
 import os
 import random
 import struct
@@ -101,6 +102,35 @@ def picture(path, width, height, box=None, grain=0):
     return path
 
 
+def screenshot(path, width=960, height=600):
+    """A page on a screen: flat, with a picture on it as a card with rounded corners (120,140, 360x260), a pale
+    photo with grain, and in it a red thing (an oval round 300,270, 140x90)."""
+    noise = random.Random(2)
+    left, top, right, bottom, radius = 120, 140, 480, 400, 12
+    rows = []
+    for y in range(height):
+        row = bytearray(b"\0")
+        for x in range(width):
+            across = max(0, left + radius - x - 0.5, x + 0.5 - (right - radius))
+            down = max(0, top + radius - y - 0.5, y + 0.5 - (bottom - radius))
+            card = left <= x < right and top <= y < bottom and math.hypot(across, down) <= radius
+            if not card:
+                value, shift = (32, 32, 36), 0
+            else:
+                thing = ((x - 300) / 70) ** 2 + ((y - 270) / 45) ** 2 < 1
+                value, shift = (200, 30, 40) if thing else (190, 196, 205), noise.randint(-10, 10)
+            row.extend(min(255, max(0, v + shift)) for v in value)
+        rows.append(bytes(row))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    with open(path, "wb") as file:
+        file.write(PNG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+    return path
+
+
 class CommandLineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -122,7 +152,7 @@ class CommandLineTests(unittest.TestCase):
     def test_help(self):
         result = run("--help", home=self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
-        for option in (b"--box", b"--at", b"--exclude", b"--output", b"--json", b"Exit status"):
+        for option in (b"--box", b"--at", b"--exclude", b"--output", b"--json", b"--screen", b"Exit status"):
             self.assertIn(option, result.stdout)
 
     def test_usage_errors_exit_2(self):
@@ -143,6 +173,7 @@ class CommandLineTests(unittest.TestCase):
             # Saving a reading only reads: a prompt or an output is for --reading.
             ((self.region, "--save-reading", "r", "--at", "1,1"), b"--save-reading only reads the picture"),
             ((self.region, "--save-reading", "r", "--reading", "r"), b"--save-reading only reads the picture"),
+            ((self.region, "--save-reading", "r", "--screen"), b"--save-reading only reads the picture"),
             ((self.region, "--save-reading", "-"), b"Save the reading where?"),
             ((self.region, "--reading", ""), b"Which reading?"),
             ((self.region, "--outline"), b"--outline is part of the JSON"),
@@ -310,6 +341,29 @@ class CommandLineTests(unittest.TestCase):
         forced = run("-", "-o", "-", "--force", home=self.home, data=installed_model(), stdin=given)
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertEqual(forced.stdout[:8], PNG)
+
+    @unittest.skipUnless(ONNX and installed_model(),
+                         "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")
+    def test_a_screenshot(self):
+        # A press on the thing in a picture on a page reads as the thing, the
+        # picture and the page round it: as a whole over a part, the picture
+        # is lifted, unless omalift is told the picture is a screen's.
+        shot = screenshot(os.path.join(self.home, "screen.png"))
+        boxes = {}
+        for arguments in ((), ("--screen",)):
+            result = run(shot, "--at", "300,270", "--mask", "--json", "-o", os.path.join(self.home, "s.png"),
+                         *arguments, home=self.home, data=installed_model())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            answer = json.loads(result.stdout)
+            boxes[arguments] = answer["subject"]
+            # The picture fills its box, rounded corners and all; the oval doesn't.
+            filled = [candidate["filled"] for candidate in answer["candidates"]]
+            self.assertGreater(max(filled), 0.9, filled)
+            self.assertLess(min(filled), 0.85, filled)
+        for key, expected in (("x", 120), ("y", 140), ("width", 360), ("height", 260)):
+            self.assertAlmostEqual(boxes[()][key], expected, delta=8, msg=key)
+        for key, expected in (("x", 230), ("y", 225), ("width", 140), ("height", 90)):
+            self.assertAlmostEqual(boxes[("--screen",)][key], expected, delta=8, msg=key)
 
     @unittest.skipUnless(ONNX and installed_model(),
                          "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")

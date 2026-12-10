@@ -32,7 +32,8 @@ Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
 
 constexpr const char *usageLine =
     "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
-    "[--candidate n] [--no-crop] [--mask [--all-candidates]] [--force] [--json [--outline]] [--reading <file>]\n"
+    "[--candidate n] [--no-crop] [--mask [--all-candidates]] [--screen] [--force] [--json [--outline]] "
+    "[--reading <file>]\n"
     "       omalift <file|-> --save-reading <file>\n"
     "       omalift --check";
 
@@ -240,7 +241,8 @@ QJsonArray candidates(const segment::Masks &masks) {
         measures.append(QJsonObject{{"score", double(c.score)}, {"area", c.area}, {"border", c.border},
                                     {"sides", QJsonObject{{"top", c.top}, {"bottom", c.bottom},
                                                           {"left", c.left}, {"right", c.right}}},
-                                    {"stability", c.stability}, {"whole", c.whole}, {"held", c.held},
+                                    {"stability", c.stability}, {"whole", c.whole}, {"filled", c.filled},
+                                    {"held", c.held},
                                     {"inside", c.boxed}, {"confident", segment::confident(c)}});
     }
     return measures;
@@ -284,6 +286,9 @@ int run(const QStringList &arguments) {
                                        "n");
     const QCommandLineOption noCrop("no-crop", "Keep the picture's whole size instead of cropping to the subject.");
     const QCommandLineOption mask("mask", "Write the subject's mask, an 8-bit grey PNG, instead of the cutout.");
+    const QCommandLineOption screen(
+        "screen", "The picture is a screenshot: a reading that is only a filled rectangle (a picture on a page, "
+                  "a card, a window) is passed over for a smaller subject inside it.");
     const QCommandLineOption force("force", "Lift it even when the model isn't sure it's a subject.");
     const QCommandLineOption json("json", "Say what was lifted as JSON.");
     const QCommandLineOption outline("outline", "With --json, give the subject's edge as well, as closed loops of "
@@ -301,8 +306,9 @@ int run(const QStringList &arguments) {
                           "cropped to what they cover together, so another can be shown without running again.");
     const QCommandLineOption check("check", "Only say whether lifting can work here: built with onnxruntime and the "
                                             "model installed. No picture; exit 0, or 3 with why.");
-    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                             &json, &outline, &saveReading, &fromReading, &check, &allCandidates})
+    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &mask, &screen,
+                                             &force, &json, &outline, &saveReading, &fromReading, &check,
+                                             &allCandidates})
         parser.addOption(*option);
     if (!parser.parse(QStringList{"omalift"} + arguments))
         return wrong(parser.errorText());
@@ -332,8 +338,8 @@ int run(const QStringList &arguments) {
     const bool reused = parser.isSet(fromReading);
 
     if (saving) {
-        for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                                 &json, &outline, &fromReading, &allCandidates})
+        for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &mask, &screen,
+                                                 &force, &json, &outline, &fromReading, &allCandidates})
             if (parser.isSet(*option))
                 return wrong("--save-reading only reads the picture: lift from what it saves with --reading.");
         if (parser.value(saveReading).isEmpty() || parser.value(saveReading) == "-")
@@ -543,6 +549,7 @@ int run(const QStringList &arguments) {
         if (const segment::Error problem = segmenter.decode(embedding, points, &masks, boxed.value_or(QRectF())))
             return fail(oneLine(problem.detail));
         masks.framed = whole;
+        masks.screen = parser.isSet(screen);
         decision = segment::decide(masks, chosen, int(points.size()), boxed.has_value(), pointed);
         if (decision.lifts)
             break;

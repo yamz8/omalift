@@ -156,6 +156,57 @@ private slots:
         QVERIFY(segment::lifts(masks({0.98f, 0.5f, 0.965f}, {jacket, box(0, 0, 1, 1), person}, press), 2));
     }
 
+    // On a screen a press on a thing in a picture reads as the thing, the
+    // picture's rectangle and the window; the picture is no subject itself.
+    void liftOnAScreenPassesOverThePicture() {
+        using Shape = std::function<float(int, int)>;
+        auto masks = [](std::array<float, 3> scores, std::array<Shape, 3> shapes, bool screen) {
+            segment::Masks m;
+            m.geometry = segment::Geometry::of(QSize(1024, 768));
+            m.scores = scores;
+            m.includes = {QPointF(400, 400)};  // the grid's 100,100
+            m.screen = screen;
+            m.logits.assign(3 * segment::maskSide * segment::maskSide, -8.0f);
+            for (int k = 0; k < 3; ++k)
+                for (int y = 0; y < segment::maskSide; ++y)
+                    for (int x = 0; x < segment::maskSide; ++x)
+                        m.logits[size_t((k * segment::maskSide + y) * segment::maskSide + x)] = shapes[k](x, y);
+            return m;
+        };
+        // A card with corners rounded `r` cells, or square.
+        auto card = [](int x0, int y0, int x1, int y1, double r = 0) {
+            return Shape([=](int x, int y) {
+                if (x < x0 || x >= x1 || y < y0 || y >= y1)
+                    return -8.0f;
+                const double dx = std::max({0.0, x0 + r - x - 0.5, x + 0.5 - (x1 - r)});
+                const double dy = std::max({0.0, y0 + r - y - 0.5, y + 0.5 - (y1 - r)});
+                return std::hypot(dx, dy) <= r ? 8.0f : -8.0f;
+            });
+        };
+        const Shape sneaker([](int x, int y) { return std::hypot((x - 100) / 2.0, y - 100) < 12 ? 8.0f : -8.0f; });
+        const Shape picture = card(70, 80, 130, 125, 3);
+        const Shape window = card(10, 10, 200, 180);
+        // What each fills of its box: the rounded card and the window are
+        // rectangles, the sneaker isn't.
+        const segment::Masks reads = masks({0.95f, 0.967f, 0.91f}, {sneaker, picture, window}, false);
+        QVERIFY(segment::measure(reads, 0).filled < 0.85);
+        QVERIFY(segment::rectangle(segment::measure(reads, 1)) && segment::rectangle(segment::measure(reads, 2)));
+        QCOMPARE(segment::measure(reads, 2).filled, 1.0);
+        // Without --screen the whole over the part is the picture, as before;
+        // with it, the sneaker.
+        QCOMPARE(segment::pick(reads), 1);
+        QCOMPARE(segment::pick(masks({0.95f, 0.967f, 0.91f}, {sneaker, picture, window}, true)), 0);
+        // A press on a picture with nothing in it reads as rectangles alone:
+        // the pick is as without it.
+        const Shape icon = card(90, 90, 110, 110);
+        QCOMPARE(segment::pick(masks({0.95f, 0.96f, 0.91f}, {icon, picture, window}, true)),
+                 segment::pick(masks({0.95f, 0.96f, 0.91f}, {icon, picture, window}, false)));
+        // The thing must lie inside the rectangle for it to be passed over:
+        // a part of the picture and more beside it is no thing in it.
+        const Shape spilling([](int x, int y) { return std::hypot((x - 130) / 2.0, y - 100) < 15 ? 8.0f : -8.0f; });
+        QCOMPARE(segment::pick(masks({0.95f, 0.967f, 0.3f}, {spilling, picture, window}, true)), 1);
+    }
+
     // A region dragged tight round a subject may cut it off along one side;
     // background fills the rim along all four.
     void liftForgivesTheOneSideARegionCutsOff() {

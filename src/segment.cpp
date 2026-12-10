@@ -474,12 +474,14 @@ Confidence measure(const Masks &masks, int candidate) {
     // labelled with the size of its own.
     std::vector<int> label(size_t(w) * h, -1);
     std::vector<qint64> sizes;
+    std::vector<QRect> spans;
     std::vector<int> stack;
     for (int start = 0; start < w * h; ++start) {
         if (label[size_t(start)] >= 0 || grid[(start / w) * maskSide + start % w] <= 0)
             continue;
         const int id = int(sizes.size());
         sizes.push_back(0);
+        spans.emplace_back(start % w, start / w, 1, 1);
         stack.assign(1, start);
         label[size_t(start)] = id;
         while (!stack.empty()) {
@@ -487,6 +489,7 @@ Confidence measure(const Masks &masks, int candidate) {
             stack.pop_back();
             ++sizes.back();
             const int x = at % w, y = at / w;
+            spans.back() |= QRect(x, y, 1, 1);
             for (int dy = -1; dy <= 1; ++dy)
                 for (int dx = -1; dx <= 1; ++dx) {
                     const int nx = x + dx, ny = y + dy;
@@ -498,8 +501,15 @@ Confidence measure(const Masks &masks, int candidate) {
                 }
         }
     }
-    const qint64 largest = sizes.empty() ? 0 : *std::max_element(sizes.begin(), sizes.end());
+    const auto biggest = std::max_element(sizes.begin(), sizes.end());
+    const qint64 largest = sizes.empty() ? 0 : *biggest;
     c.whole = in ? double(largest) / in : 0;
+    // How much of its bounding box the largest piece fills, in whole cells:
+    // a rectangle on the grid fills it all, however it falls on the cells.
+    if (largest) {
+        const QRect span = spans[size_t(biggest - sizes.begin())];
+        c.filled = double(largest) / (qint64(span.width()) * span.height());
+    }
     // Where it meets each side, leaving out the specks the cut drops (see
     // dropSpecks): a scatter of them along an edge is no part of the subject.
     const qint64 smallest = std::max<qint64>(1, qint64(w) * h / 1000);
@@ -600,6 +610,18 @@ bool confident(const Confidence &c) {
     return c.bottom >= 0.25 && c.top < 0.05 && std::max(c.left, c.right) < 0.5;
 }
 
+bool rectangle(const Confidence &c) {
+    // From a screenshot of three windows (a page of pictures, a terminal
+    // showing one, a picture viewer): the pictures' rectangles, rounded
+    // corners and all, fill 0.97 to 0.99 of their bounding boxes, and the
+    // windows, borders and what overlaps them, 0.93 to 0.95; the things in
+    // the pictures, sneakers and a cat, 0.57 to 0.89. Of 39 subjects in
+    // photos none fills more than 0.75, and of every reading of them and of
+    // background, 0.91 at most. A thing that is itself a rectangle face on,
+    // a phone or a book, fills as much as a picture does.
+    return c.filled >= 0.9;
+}
+
 int pick(const Masks &masks) {
     if (!masks.valid())
         return -1;
@@ -625,6 +647,37 @@ int pick(const Masks &masks) {
     // guess, not a floor: a bicycle's frame is 0.51 and its best rival 0.69.
     for (size_t k = 0; k < 3; ++k)
         clean[k] = clean[k] && c[k].stability >= steadiest - 0.2;
+    // How much of one guess lies inside another.
+    const QSize grid(std::clamp(masks.geometry.scaled.width() / 4, 1, maskSide),
+                     std::clamp(masks.geometry.scaled.height() / 4, 1, maskSide));
+    auto inside = [&](int part, int whole) {
+        const float *a = masks.logits.data() + size_t(part) * maskSide * maskSide;
+        const float *b = masks.logits.data() + size_t(whole) * maskSide * maskSide;
+        qint64 in = 0, both = 0;
+        for (int y = 0; y < grid.height(); ++y)
+            for (int x = 0; x < grid.width(); ++x)
+                if (a[y * maskSide + x] > 0) {
+                    ++in;
+                    both += b[y * maskSide + x] > 0;
+                }
+        return in ? double(both) / in : 0.0;
+    };
+    // On a screen, a press on a picture in a page reads as the thing in it,
+    // the picture's rectangle, and the window: a whole over a part (below)
+    // would take the picture. So a rectangle is passed over when a smaller
+    // reading lies inside it that is a subject and no rectangle itself; when
+    // every reading is a rectangle, the pick is as anywhere else.
+    if (masks.screen) {
+        int thing = -1;
+        for (int k = 0; k < 3; ++k)
+            if (clean[size_t(k)] && !rectangle(c[size_t(k)]) && confident(c[size_t(k)])
+                && (thing < 0 || c[size_t(k)].area < c[size_t(thing)].area))
+                thing = k;
+        for (int k = 0; k < 3; ++k)
+            if (thing >= 0 && rectangle(c[size_t(k)]) && c[size_t(k)].area > c[size_t(thing)].area
+                && inside(thing, k) >= 0.9)
+                clean[size_t(k)] = false;
+    }
     int chosen = -1;
     for (int k = 0; k < 3; ++k)
         if (clean[size_t(k)] && (chosen < 0 || c[size_t(k)].score > c[size_t(chosen)].score))
@@ -642,20 +695,6 @@ int pick(const Masks &masks) {
     // name tag to the cat (83 times). Nearly as well is within 0.03: a cat
     // with the laptop it sits on is 0.055 below the cat, a kitten with the
     // teddy beside it 0.12 below the kitten.
-    const QSize grid(std::clamp(masks.geometry.scaled.width() / 4, 1, maskSide),
-                     std::clamp(masks.geometry.scaled.height() / 4, 1, maskSide));
-    auto inside = [&](int part, int whole) {
-        const float *a = masks.logits.data() + size_t(part) * maskSide * maskSide;
-        const float *b = masks.logits.data() + size_t(whole) * maskSide * maskSide;
-        qint64 in = 0, both = 0;
-        for (int y = 0; y < grid.height(); ++y)
-            for (int x = 0; x < grid.width(); ++x)
-                if (a[y * maskSide + x] > 0) {
-                    ++in;
-                    both += b[y * maskSide + x] > 0;
-                }
-        return in ? double(both) / in : 0.0;
-    };
     const Confidence part = c[size_t(chosen)];
     int whole = chosen;
     for (int k = 0; k < 3; ++k) {

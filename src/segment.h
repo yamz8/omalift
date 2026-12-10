@@ -115,6 +115,10 @@ struct Masks {
     // The box is the picture's own frame (omalift with no box or point): a
     // region dragged round a subject may cut it off along one side.
     bool framed = false;
+    // The picture is a screen's: a reading that is only a filled rectangle
+    // (a picture, a card, a window) is the frame round a subject, passed over
+    // for a smaller one inside it that is a subject (see pick()).
+    bool screen = false;
     std::array<float, 3> scores{};
     std::vector<float> logits;  // 3 x 256 x 256
     int best() const;
@@ -132,7 +136,9 @@ struct Masks {
 // the box; the edge is a rim just inside it, a twentieth of its size deep
 // (sky or grass boxed reaches into it all round, a subject boxed with room
 // round it hardly does); and holding means lying mostly inside it (boxed,
-// the share of the mask that does) as well.
+// the share of the mask that does) as well. And how much of its bounding
+// box its largest piece fills: a rectangle, a picture or a window on a
+// screen, fills all of it.
 struct Confidence {
     float score = 0;
     double area = 0;
@@ -140,6 +146,7 @@ struct Confidence {
     double top = 0, bottom = 0, left = 0, right = 0;
     double stability = 0;
     double whole = 0;
+    double filled = 0;
     double boxed = 1;
     bool held = false;
     bool inBox = false;  // measured against a box rather than the picture
@@ -147,6 +154,9 @@ struct Confidence {
 Confidence measure(const Masks &masks, int candidate);
 // Whether a mask is a subject to lift: see the rule in confident()'s body.
 bool confident(const Confidence &c);
+// Whether a reading is only a filled rectangle: on a screen, a picture, a
+// card or a window, not a thing.
+bool rectangle(const Confidence &c);
 // Which of the three guesses a press means: a whole subject over a part of
 // it, a clean edge over one that drags in pieces of a neighbour. -1 when
 // none holds the press in one piece. See the rule in pick()'s body.
