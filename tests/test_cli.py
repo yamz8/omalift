@@ -43,6 +43,39 @@ def installed_model():
     return None
 
 
+def pixels(png):
+    # An 8-bit PNG's rows, unfiltered, and its channels: enough for the
+    # masks omalift writes.
+    width, height, depth, kind = struct.unpack(">IIBB", png[16:26])
+    assert depth == 8, depth
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[kind]
+    data, at = b"", 8
+    while at < len(png):
+        length, name = struct.unpack(">I4s", png[at:at + 8])
+        if name == b"IDAT":
+            data += png[at + 8:at + 8 + length]
+        at += 12 + length
+    raw, stride, rows, previous = zlib.decompress(data), width * channels, [], bytes(width * channels)
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for x in range(stride):
+            left = line[x - channels] if x >= channels else 0
+            up, corner = previous[x], previous[x - channels] if x >= channels else 0
+            if kind == 1:
+                line[x] = (line[x] + left) & 255
+            elif kind == 2:
+                line[x] = (line[x] + up) & 255
+            elif kind == 3:
+                line[x] = (line[x] + (left + up) // 2) & 255
+            elif kind == 4:
+                estimate = left + up - corner
+                near = min((abs(estimate - left), 0, left), (abs(estimate - up), 1, up), (abs(estimate - corner), 2, corner))
+                line[x] = (line[x] + near[2]) & 255
+        rows.append(bytes(line))
+        previous = line
+    return width, height, channels, rows
+
+
 def picture(path, width, height, box=None, grain=0):
     """A PNG of grey, with a red box (x, y, w, h) on it if given, and grain as a photo has: written here, so the
     tests need nothing but Python."""
@@ -114,6 +147,7 @@ class CommandLineTests(unittest.TestCase):
             ((self.region, "--reading", ""), b"Which reading?"),
             ((self.region, "--outline"), b"--outline is part of the JSON"),
             ((self.region, "--check"), b"--check takes nothing else"),
+            ((self.region, "--all-candidates"), b"--all-candidates writes masks"),
             (("--check", "--json"), b"--check takes nothing else"),
         ]
         for arguments, message in cases:
@@ -315,6 +349,29 @@ class CommandLineTests(unittest.TestCase):
             for x, y in zip(loop[::2], loop[1::2]):
                 self.assertTrue(subject["x"] - 2 <= x <= subject["x"] + subject["width"] + 2, x)
                 self.assertTrue(subject["y"] - 2 <= y <= subject["y"] + subject["height"] + 2, y)
+        # All three readings in one run: the chosen one's mask, edge and box
+        # are the single mask's, as the red, green or blue it names.
+        single = run(self.region, "-o", "-", "--at", "300,250", "--mask", "--no-crop", "--json", "--outline",
+                     "--reading", reading, home=self.home, data=installed_model())
+        every = run(self.region, "-o", "-", "--at", "300,250", "--mask", "--all-candidates", "--no-crop", "--json",
+                    "--outline", "--reading", reading, home=self.home, data=installed_model())
+        self.assertEqual(every.returncode, 0, every.stderr)
+        one, three = json.loads(single.stderr), json.loads(every.stderr)
+        chosen = three["candidate"]
+        self.assertEqual(chosen, one["candidate"])
+        self.assertEqual([cut["candidate"] for cut in three["cuts"]], [0, 1, 2])
+        self.assertEqual(three["cuts"][chosen]["subject"], one["subject"])
+        self.assertEqual(three["cuts"][chosen]["outline"], one["outline"])
+        width, height, channels, rows = pixels(every.stdout)
+        self.assertEqual((width, height, channels), (600, 500, 3))
+        self.assertEqual([row[chosen::3] for row in rows], pixels(single.stdout)[3])
+        cropped = json.loads(run(self.region, "-o", "-", "--at", "300,250", "--mask", "--all-candidates", "--json",
+                                 "--reading", reading, home=self.home, data=installed_model()).stderr)
+        for cut in cropped["cuts"]:
+            if cut["subject"]:
+                box, crop = cut["subject"], cropped["crop"]
+                self.assertTrue(crop["x"] <= box["x"] and box["x"] + box["width"] <= crop["x"] + crop["width"])
+                self.assertTrue(crop["y"] <= box["y"] and box["y"] + box["height"] <= crop["y"] + crop["height"])
         # The mask: 8-bit grey, the subject's size.
         mask = run(self.region, "-o", "-", "--at", "300,250", "--mask", "--json", "--reading", reading,
                    home=self.home, data=installed_model())

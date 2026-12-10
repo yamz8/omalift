@@ -13,6 +13,7 @@
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -31,7 +32,7 @@ Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
 
 constexpr const char *usageLine =
     "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
-    "[--candidate n] [--no-crop] [--mask] [--force] [--json [--outline]] [--reading <file>]\n"
+    "[--candidate n] [--no-crop] [--mask [--all-candidates]] [--force] [--json [--outline]] [--reading <file>]\n"
     "       omalift <file|-> --save-reading <file>\n"
     "       omalift --check";
 
@@ -158,6 +159,33 @@ QImage grey(const QImage &alpha, QRect crop) {
     return out;
 }
 
+// The three readings' masks as one picture's red, green and blue, cropped.
+QImage channels(const std::array<QImage, 3> &alphas, QRect crop) {
+    QImage out(crop.size(), QImage::Format_RGB888);
+    for (int y = 0; y < crop.height(); ++y) {
+        uchar *line = out.scanLine(y);
+        for (int k = 0; k < 3; ++k) {
+            const uchar *in = alphas[k].constScanLine(crop.top() + y) + crop.left();
+            for (int x = 0; x < crop.width(); ++x)
+                line[3 * x + k] = in[x];
+        }
+    }
+    return out;
+}
+
+// An edge's loops, each flat, x then y, to two places: a loop is hundreds
+// of points, and a hundredth of a pixel is finer than anything drawn.
+QJsonArray loopsJson(const QList<QPolygonF> &loops) {
+    QJsonArray all;
+    for (const QPolygonF &loop : loops) {
+        QJsonArray points;
+        for (const QPointF &point : loop)
+            points << std::round(point.x() * 100) / 100 << std::round(point.y() * 100) / 100;
+        all.append(points);
+    }
+    return all;
+}
+
 // The PNG made whole before any of it goes out, so a write that fails is
 // omalift's to say in one line, not the PNG library's.
 QByteArray png(const QImage &image) {
@@ -268,10 +296,13 @@ int run(const QStringList &arguments) {
                                          "Lift with a reading --save-reading saved of the same picture, without "
                                          "reading it again.",
                                          "file");
+    const QCommandLineOption allCandidates(
+        "all-candidates", "With --mask, write all three readings' masks as the red, green and blue of one PNG, "
+                          "cropped to what they cover together, so another can be shown without running again.");
     const QCommandLineOption check("check", "Only say whether lifting can work here: built with onnxruntime and the "
                                             "model installed. No picture; exit 0, or 3 with why.");
     for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                             &json, &outline, &saveReading, &fromReading, &check})
+                                             &json, &outline, &saveReading, &fromReading, &check, &allCandidates})
         parser.addOption(*option);
     if (!parser.parse(QStringList{"omalift"} + arguments))
         return wrong(parser.errorText());
@@ -302,12 +333,14 @@ int run(const QStringList &arguments) {
 
     if (saving) {
         for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
-                                                 &json, &outline, &fromReading})
+                                                 &json, &outline, &fromReading, &allCandidates})
             if (parser.isSet(*option))
                 return wrong("--save-reading only reads the picture: lift from what it saves with --reading.");
         if (parser.value(saveReading).isEmpty() || parser.value(saveReading) == "-")
             return wrong("Save the reading where? --save-reading takes a file.");
     }
+    if (parser.isSet(allCandidates) && !parser.isSet(mask))
+        return wrong("--all-candidates writes masks: it goes with --mask.");
     if (parser.isSet(outline) && !parser.isSet(json))
         return wrong("--outline is part of the JSON: it goes with --json.");
     if (reused && parser.value(fromReading).isEmpty())
@@ -560,9 +593,34 @@ int run(const QStringList &arguments) {
             return nothingFound;
         }
     }
-    const QRect crop = parser.isSet(noCrop) ? QRect(QPoint(0, 0), size) : bounds;
+    // Each reading's cut, the chosen one's as above and the other two's on
+    // threads of their own: a caller showing another needn't run again.
+    const bool all = parser.isSet(allCandidates);
+    std::array<QImage, 3> alphas;
+    std::array<QList<QPolygonF>, 3> edges;
+    std::array<QRect, 3> boxes;
+    QRect covered = bounds;
+    if (all) {
+        std::vector<std::thread> cutting;
+        for (int k = 0; k < 3; ++k)
+            if (k != chosen)
+                cutting.emplace_back([&, k] {
+                    alphas[k] = segment::alpha(masks, k, parser.isSet(outline) ? &edges[k] : nullptr);
+                    boxes[k] = segment::bounds(alphas[k]);
+                });
+        for (std::thread &thread : cutting)
+            thread.join();
+        alphas[chosen] = alpha;
+        edges[chosen] = edge;
+        boxes[chosen] = bounds;
+        for (const QRect &box : boxes)
+            covered |= box;
+    }
+    const QRect crop = parser.isSet(noCrop) ? QRect(QPoint(0, 0), size) : covered;
     QImage lifted;
-    if (parser.isSet(mask)) {
+    if (all) {
+        lifted = channels(alphas, crop);
+    } else if (parser.isSet(mask)) {
         lifted = grey(alpha, crop);
     } else {
         if (!readPicture())
@@ -598,17 +656,26 @@ int run(const QStringList &arguments) {
                            {"candidates", candidates(masks)}};
         if (boxed)
             answer.insert("box", boxJson(*boxed));
-        if (parser.isSet(outline)) {
-            // Each loop flat, x then y, to two places: a loop is hundreds of
-            // points, and a hundredth of a pixel is finer than anything drawn.
-            QJsonArray loops;
-            for (const QPolygonF &loop : edge) {
-                QJsonArray points;
-                for (const QPointF &point : loop)
-                    points << std::round(point.x() * 100) / 100 << std::round(point.y() * 100) / 100;
-                loops.append(points);
+        if (parser.isSet(outline))
+            answer.insert("outline", loopsJson(edge));
+        if (all) {
+            // In the PNG's channels' order: red is 0, green 1, blue 2. One
+            // with nothing in it has no subject.
+            QJsonArray cuts;
+            for (int k = 0; k < 3; ++k) {
+                QJsonObject cut{{"candidate", k},
+                                {"subject", boxes[k].isEmpty() ? QJsonValue()
+                                                               : QJsonValue(QJsonObject{{"x", boxes[k].x()},
+                                                                                        {"y", boxes[k].y()},
+                                                                                        {"width", boxes[k].width()},
+                                                                                        {"height", boxes[k].height()}})}};
+                if (parser.isSet(outline))
+                    cut.insert("outline", loopsJson(edges[k]));
+                cuts.append(cut);
             }
-            answer.insert("outline", loops);
+            answer.insert("crop", QJsonObject{{"x", crop.x()}, {"y", crop.y()},
+                                              {"width", crop.width()}, {"height", crop.height()}});
+            answer.insert("cuts", cuts);
         }
         print(report, answer);
     } else {
