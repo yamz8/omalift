@@ -268,13 +268,18 @@ class CommandLineTests(unittest.TestCase):
         saved = run(self.region, "--save-reading", reading, home=self.home, data=installed_model())
         self.assertEqual(saved.returncode, 0, saved.stderr)
         self.assertTrue(os.path.isfile(reading))
-        for arguments in (("--at", "300,250", "--json"), ("--json",), ("--box", "100,50,400,400", "--json")):
+        for arguments in (("--at", "300,250", "--json"), ("--json",), ("--box", "100,50,400,400", "--mask", "--json")):
             fresh = run(self.region, "-o", "-", *arguments, home=self.home, data=installed_model())
             again = run(self.region, "-o", "-", *arguments, "--reading", reading, home=self.home,
                         data=installed_model())
             self.assertEqual(fresh.returncode, 0, fresh.stderr)
             self.assertEqual((fresh.returncode, fresh.stdout, fresh.stderr),
                              (again.returncode, again.stdout, again.stderr), arguments)
+        # The mask: 8-bit grey, the subject's size.
+        mask = run(self.region, "-o", "-", "--at", "300,250", "--mask", "--json", "--reading", reading,
+                   home=self.home, data=installed_model())
+        self.assertEqual(mask.stdout[24:26], bytes([8, 0]))
+        self.assertEqual(int.from_bytes(mask.stdout[16:20], "big"), json.loads(mask.stderr)["subject"]["width"])
         # A reading that isn't this picture's, or is cut short, or isn't one:
         # it couldn't run (3), and says why in a line; never a lift.
         with open(reading, "rb") as file:

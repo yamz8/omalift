@@ -15,7 +15,7 @@ With no box and no point, the picture itself is taken as drawn round the subject
 
 ```text
 omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]...
-        [--candidate n] [--no-crop] [--force] [--json] [--reading <file>]
+        [--candidate n] [--no-crop] [--mask] [--force] [--json] [--reading <file>]
 omalift <file|-> --save-reading <file>
 ```
 
@@ -25,9 +25,10 @@ omalift <file|-> --save-reading <file>
 - `--at x,y` is a point on the subject, `--exclude x,y` one on what isn't part of it; repeat either. They can go with a box.
 - `--candidate n` takes another of the model's three readings (0 a part, 1 the thing, 2 the thing and more) instead of the one picked. Without `--at` it is still held to the gate below.
 - `--no-crop` keeps the picture's whole size, transparent round the subject.
+- `--mask` writes the subject's mask instead of the cutout: an 8-bit grey PNG, white where the subject is, cropped the same way. It is much quicker to make and write than a large picture's cutout, for a program that has the picture already.
 - `--force` lifts what the model found even when it isn't sure it's a subject.
 - `--json` says what was lifted: `lifted` (true), `output`, the PNG's `width` and `height`, `subject` (its box in the picture), `box` (the box used, if any), the `candidate`, its `score`, all three `scores`, and each candidate's measures (`score`, `area`, `border`, `sides`, `stability`, `whole`, `held`, `inside`, `confident`). When nothing is found it says so the same way: `lifted` false, the `reason`, the `box`, the `scores` and the `candidates`. With `-o -` it goes to standard error, so standard output carries the PNG alone.
-- `--save-reading <file>` only reads the picture, the slow part (about a second and a half on a laptop), and saves that reading to the file; `--reading <file>` then lifts from it without reading the picture again, so a program that reads a picture ahead of a press lifts in well under a second (see Speed). Everything else is the same with a reading as without, byte for byte. `--save-reading` writes the file whole or not at all: stopped partway, it leaves nothing. To read at low priority, run it so: `chrt --idle 0 omalift photo.jpg --save-reading photo.reading`.
+- `--save-reading <file>` only reads the picture, the slow part (about a second and a half on a laptop), and saves that reading to the file; `--reading <file>` then lifts from it without reading the picture again, so a program that reads a picture ahead of a press lifts in under half a second (see Speed). Everything else is the same with a reading as without, byte for byte. `--save-reading` writes the file whole or not at all: stopped partway, it leaves nothing. To read at low priority, run it so: `chrt --idle 0 omalift photo.jpg --save-reading photo.reading`.
 
 A reading is 8 MB: an 8-byte `OMALIFTR`, a version, the picture's upright width and height, a BLAKE2b-256 hash of the picture's bytes, the installed encoder file's size and modification time, then the encoder's two 256×64×64 arrays of floats, little-endian. One that is of another picture, from another model or version, or cut short is refused (exit 3, saying which), never used.
 
@@ -95,12 +96,12 @@ The encoder's run is most of it, and doesn't depend on the region's size: the mo
 
 From a reading saved beforehand (`--save-reading`, about 1.7 s for these pictures), a lift skips the encoder. On the same laptop, a point on the subject, the PNG to a pipe, the median of five runs:
 
-| Picture | Cutout, cropped | Cutout, `--no-crop` |
-|---|---|---|
-| 1500×1500 (2.3 MP) | 458 ms | 717 ms |
-| 3223×4000 (12.9 MP) | 720 ms | 2.35 s |
+| Picture | Cutout, cropped | Cutout, `--no-crop` | Mask, cropped | Mask, `--no-crop` |
+|---|---|---|---|---|
+| 1500×1500 (2.3 MP) | 458 ms | 717 ms | 422 ms | 446 ms |
+| 3223×4000 (12.9 MP) | 720 ms | 2.35 s | 449 ms | 579 ms |
 
-Opening the decoder takes about 200 ms of that, its run 105 ms, the cut 70–80 ms, and loading and checking the reading 15–35 ms (it opens alongside); starting and ending the process are about 35 ms. The rest is the picture's own pixels (200 ms to decode the larger JPEG) and the PNG of them, which is what makes a large `--no-crop` cutout slow.
+Of a cropped mask's 422–449 ms, opening the decoder takes about 200 ms, its run 105 ms, the cut 70–80 ms, and loading and checking the reading 15–35 ms (it opens alongside); starting and ending the process are about 35 ms. A cutout needs the picture's own pixels as well (200 ms to decode the larger JPEG) and a PNG of them, which is what makes a large `--no-crop` cutout slow; the mask needs neither, unless a press is to be checked for a scrap of text.
 
 Run from a script that freezes the screen while a region is chosen (`hyprpicker -z`), unfreeze it before omalift starts: the frozen overlay redraws continuously and takes enough of a two-core machine to double omalift's time.
 

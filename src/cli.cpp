@@ -16,6 +16,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <thread>
 
@@ -30,7 +31,7 @@ Q_STATIC_LOGGING_CATEGORY(timing, "omalift", QtInfoMsg)
 
 constexpr const char *usageLine =
     "Usage: omalift <file|-> [-o <file|->] [--box x,y,w,h] [--at x,y]... [--exclude x,y]... "
-    "[--candidate n] [--no-crop] [--force] [--json] [--reading <file>]\n"
+    "[--candidate n] [--no-crop] [--mask] [--force] [--json] [--reading <file>]\n"
     "       omalift <file|-> --save-reading <file>";
 
 // A cutout is a picture's worth of pixels at most: zlib's default effort
@@ -147,6 +148,15 @@ QString unwritable(const QString &path) {
     return {};
 }
 
+// The mask as an 8-bit grey picture, cropped: what --mask writes instead of
+// the cutout, so neither the picture's pixels nor its colours go into it.
+QImage grey(const QImage &alpha, QRect crop) {
+    QImage out(crop.size(), QImage::Format_Grayscale8);
+    for (int y = 0; y < crop.height(); ++y)
+        std::memcpy(out.scanLine(y), alpha.constScanLine(crop.top() + y) + crop.left(), size_t(crop.width()));
+    return out;
+}
+
 // The PNG made whole before any of it goes out, so a write that fails is
 // omalift's to say in one line, not the PNG library's.
 QByteArray png(const QImage &image) {
@@ -244,6 +254,7 @@ int run(const QStringList &arguments) {
                                        "and more (default: the one it's surest of).",
                                        "n");
     const QCommandLineOption noCrop("no-crop", "Keep the picture's whole size instead of cropping to the subject.");
+    const QCommandLineOption mask("mask", "Write the subject's mask, an 8-bit grey PNG, instead of the cutout.");
     const QCommandLineOption force("force", "Lift it even when the model isn't sure it's a subject.");
     const QCommandLineOption json("json", "Say what was lifted as JSON.");
     const QCommandLineOption saveReading("save-reading",
@@ -254,7 +265,7 @@ int run(const QStringList &arguments) {
                                          "Lift with a reading --save-reading saved of the same picture, without "
                                          "reading it again.",
                                          "file");
-    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &force,
+    for (const QCommandLineOption *option : {&help, &output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
                                              &json, &saveReading, &fromReading})
         parser.addOption(*option);
     if (!parser.parse(QStringList{"omalift"} + arguments))
@@ -276,7 +287,7 @@ int run(const QStringList &arguments) {
     const bool reused = parser.isSet(fromReading);
 
     if (saving) {
-        for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &force,
+        for (const QCommandLineOption *option : {&output, &box, &at, &exclude, &candidate, &noCrop, &mask, &force,
                                                  &json, &fromReading})
             if (parser.isSet(*option))
                 return wrong("--save-reading only reads the picture: lift from what it saves with --reading.");
@@ -371,7 +382,7 @@ int run(const QStringList &arguments) {
         }
     }
     // The picture's pixels: read at once, unless a reading means only the
-    // cutout and a scrap of text's test need them, and then only then.
+    // cutout (or a scrap of text's test) needs them, and then only then.
     auto readPicture = [&]() -> bool {
         if (!image.isNull())
             return true;
@@ -533,11 +544,16 @@ int run(const QStringList &arguments) {
         }
     }
     const QRect crop = parser.isSet(noCrop) ? QRect(QPoint(0, 0), size) : bounds;
-    if (!readPicture())
-        return fail(error);
-    if (image.size() != size)
-        return fail("Can't lift from the reading " + parser.value(fromReading) + ": it is of another picture.");
-    const QImage lifted = segment::cutout(image, alpha, crop);
+    QImage lifted;
+    if (parser.isSet(mask)) {
+        lifted = grey(alpha, crop);
+    } else {
+        if (!readPicture())
+            return fail(error);
+        if (image.size() != size)
+            return fail("Can't lift from the reading " + parser.value(fromReading) + ": it is of another picture.");
+        lifted = segment::cutout(image, alpha, crop);
+    }
     image = QImage();
     qCDebug(timing, "cut out in %lld ms from the start", clock.elapsed());
     if (toOutput) {
