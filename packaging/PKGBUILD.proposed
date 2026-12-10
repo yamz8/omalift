@@ -2,14 +2,13 @@
 # Not placed there yet. Before it is:
 #   - replace the two PLACEHOLDER lines with the release's tag and its sha256sum;
 #   - the MobileSAM model is not part of this package (see README.md, The model).
-# Maintainer: David Heinemeier Hansson <david@hey.com>
 
 pkgname=omalift
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Lift the subject out of a picture onto transparency"
 arch=('x86_64' 'aarch64')
-url='https://github.com/omacom/omalift'
+url='https://github.com/yamz8/omalift'
 license=('MIT')
 options=('!debug')
 depends=(

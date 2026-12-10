@@ -63,7 +63,7 @@ Loosely framed, SAM can take in what stands beside the subject: a Beatle with th
 
 ## The model
 
-omalift needs onnxruntime, and MobileSAM's two ONNX files, `vision_encoder.onnx` (fp32) and `prompt_encoder_mask_decoder.onnx`, from [`HRusby/mobilesam-onnx`](https://huggingface.co/HRusby/mobilesam-onnx). It looks for them in `omalift/models/mobilesam/` under `$XDG_DATA_HOME` (`~/.local/share`), then under each of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`); failing those, in Omaview's `omaview/models/mobilesam/` in the same order, so one copy serves both. It never downloads them. Without them it exits 1 and says where they belong.
+omalift needs onnxruntime, and MobileSAM's two ONNX files, `vision_encoder.onnx` (fp32) and `prompt_encoder_mask_decoder.onnx`, made from MobileSAM's official checkpoint as described below. It looks for them in `omalift/models/mobilesam/` under `$XDG_DATA_HOME` (`~/.local/share`), then under each of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`); failing those, in Omaview's `omaview/models/mobilesam/` in the same order, so one copy serves both. It never downloads them. Without them it exits 3 and says where they belong.
 
 ### Making the model files
 
@@ -76,7 +76,7 @@ python -I tools/export-mobilesam.py --mobilesam MobileSAM --output ~/.local/shar
 
 The checkpoint is read as weights only (`torch.load(weights_only=True)`), so nothing in it can run code; if that fails, the export stops. The files have the interface `src/segment.cpp` uses: the encoder takes the picture already scaled to 1024 on its longer side, normalised with ImageNet's mean and spread and zero-padded at the right and bottom, and gives the embedding and its positional encoding; the decoder takes points as `[1,1,N,2]` with labels 1 include, 0 exclude, 2 and 3 a box's corners, appends SAM's padding point itself, and gives the three multimask readings as 256×256 logits with their scores. The script checks both files against PyTorch in onnxruntime and prints their sha256.
 
-Made from commit `f706ad9` of MobileSAM (checkpoint sha256 `6dbb9052…37d6c2f`) with PyTorch 2.15 at opset 17, the files give the same scores and masks as HRusby's conversion: the decoder's outputs are identical, the encoder's within 1e-6, and on 44 screen-sized regions (39 round subjects, 5 of background) they lifted and refused the same ones, every cutout pixel for pixel the same.
+Made from commit `f706ad9` of MobileSAM (checkpoint sha256 `6dbb9052…37d6c2f`) with PyTorch 2.15 at opset 17, the files give the same scores and masks as an earlier third-party conversion, [`HRusby/mobilesam-onnx`](https://huggingface.co/HRusby/mobilesam-onnx), that omalift was first developed against: the decoder's outputs are identical, the encoder's within 1e-6, and on 44 screen-sized regions (39 round subjects, 5 of background) they lifted and refused the same ones, every cutout pixel for pixel the same.
 
 ## Speed
 
@@ -93,6 +93,6 @@ Run from a script that freezes the screen while a region is chosen (`hyprpicker 
 
 ## Building
 
-Qt 6 Core and Gui (`qt6-base`), `onnxruntime` (`onnxruntime-cpu`), `cmake`, and `python` for the tests, which make their own pictures. `bin/build` builds into `build/`; `bin/test` builds and runs the tests: the pick and gate rules, the core count, and the command as a script uses it. The tests that run the model itself run only where it is installed, and show as skipped elsewhere: without it, 5 of the 9 command tests are skipped, and that includes CI, which has no model (none is packaged, and the one in use is a third party's conversion), so CI checks the command line, the exit codes for usage and a missing model, and the rules on made-up readings, not lifting itself. The CMake option `OMALIFT_ONNX` is `AUTO` (use onnxruntime when it's found), `ON` or `OFF`; built without it (onnxruntime isn't packaged for ARM yet), omalift says it can't lift and why. `cmake --install build --prefix ~/.local` installs it for one user.
+Qt 6 Core and Gui (`qt6-base`), `onnxruntime` (`onnxruntime-cpu`), `cmake`, and `python` for the tests, which make their own pictures. `bin/build` builds into `build/`; `bin/test` builds and runs the tests: the pick and gate rules, the core count, and the command as a script uses it. The tests that run the model itself run only where it is installed, and show as skipped elsewhere: without it, 5 of the 9 command tests are skipped, and that includes CI, which has no model (none is packaged yet), so CI checks the command line, the exit codes for usage and a missing model, and the rules on made-up readings, not lifting itself. The CMake option `OMALIFT_ONNX` is `AUTO` (use onnxruntime when it's found), `ON` or `OFF`; built without it (onnxruntime isn't packaged for ARM yet), omalift says it can't lift and why. `cmake --install build --prefix ~/.local` installs it for one user.
 
 omalift has no window and needs no display: it runs as a `QCoreApplication`.
