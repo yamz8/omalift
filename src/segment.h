@@ -147,6 +147,10 @@ struct Confidence {
     double stability = 0;
     double whole = 0;
     double filled = 0;
+    // The share of that bounding box's own edge the largest piece lies
+    // along: a thing touches its box here and there, what lies round a
+    // thing in a picture runs along most of it.
+    double rim = 0;
     double boxed = 1;
     bool held = false;
     bool inBox = false;  // measured against a box rather than the picture
@@ -157,6 +161,10 @@ bool confident(const Confidence &c);
 // Whether a reading is only a filled rectangle: on a screen, a picture, a
 // card or a window, not a thing.
 bool rectangle(const Confidence &c);
+// Whether a reading is what lies round a thing in a picture on a screen,
+// the snow round a cat: no rectangle, for the hole the thing leaves, but
+// along most of its bounding box's edge as a rectangle is.
+bool backdrop(const Confidence &c);
 // Which of the three guesses a press means: a whole subject over a part of
 // it, a clean edge over one that drags in pieces of a neighbour. -1 when
 // none holds the press in one piece. See the rule in pick()'s body.
