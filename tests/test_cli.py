@@ -285,7 +285,7 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(error.count(b"\n"), 1, error)
 
     # The model isn't packaged anywhere yet, so these run where someone has
-    # installed it and say they were skipped elsewhere.
+    # installed it, CI included, and say they were skipped elsewhere.
     @unittest.skipUnless(ONNX and installed_model(),
                          "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")
     def test_the_whole_region_is_the_box(self):
