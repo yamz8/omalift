@@ -18,6 +18,7 @@
 
 #ifdef OMALIFT_ONNX
 #include <onnxruntime_cxx_api.h>
+#include <dlfcn.h>
 #endif
 #ifdef Q_OS_LINUX
 #include <sched.h>
@@ -335,6 +336,54 @@ bool supported() {
 #endif
 }
 
+#ifdef OMALIFT_ONNX
+namespace {
+
+// onnxruntime is loaded when first needed, not linked: Arch versions its
+// symbols by release (VERS_1.32.0), so a binary linked to one release won't
+// start with the next. Only OrtGetApiBase is looked up, by name alone; the
+// API it gives is numbered, and any release from the headers' on gives it.
+// Loaded once, and never let go.
+Error loadRuntime() {
+    const auto unusable = [](const QString &why) {
+        return Error{Problem::Unsupported, "onnxruntime can't be loaded, so omalift can't lift subjects out of pictures: "
+                                               + why};
+    };
+    void *library = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!library)
+        return unusable(QString::fromLocal8Bit(dlerror()).simplified() + '.');
+    using GetApiBase = const OrtApiBase *(*)();
+    const auto getApiBase = reinterpret_cast<GetApiBase>(dlsym(library, "OrtGetApiBase"));
+    const OrtApiBase *base = getApiBase ? getApiBase() : nullptr;
+    if (!base)
+        return unusable("libonnxruntime.so.1 isn't onnxruntime: it has no OrtGetApiBase.");
+    const QString version = QString::fromUtf8(base->GetVersionString ? base->GetVersionString() : "");
+    // Asked of an older release, GetApi prints its own complaint; a release's
+    // minor number is its API's, so an older one is told apart first.
+    const QStringList parts = version.split('.');
+    bool numbered = false;
+    const int minor = parts.size() > 1 && parts[0] == "1" ? parts[1].toInt(&numbered) : 0;
+    const OrtApi *api = numbered && minor < ORT_API_VERSION ? nullptr : base->GetApi(ORT_API_VERSION);
+    if (!api)
+        return unusable(QString("it is %1, older than the 1.%2 this omalift was built for.")
+                            .arg(version.isEmpty() ? "an unknown release" : version)
+                            .arg(ORT_API_VERSION));
+    Ort::InitApi(api);
+    return {};
+}
+
+}  // namespace
+#endif
+
+Error runtime() {
+#ifdef OMALIFT_ONNX
+    static const Error loaded = loadRuntime();
+    return loaded;
+#else
+    return {Problem::Unsupported, "This omalift was built without onnxruntime, so it can't lift subjects out of pictures."};
+#endif
+}
+
 QString modelPath() {
     // Omalift's own folder under $XDG_DATA_HOME first, then under each of
     // $XDG_DATA_DIRS, with their defaults when unset (the XDG order, as Qt
@@ -370,8 +419,8 @@ QString implausible(const QString &path) {
 }  // namespace
 
 Error available() {
-    if (!supported())
-        return {Problem::Unsupported, "This omalift was built without onnxruntime, so it can't lift subjects out of pictures."};
+    if (const Error error = runtime())
+        return error;
     const QString folder = modelPath();
     if (folder.isEmpty())
         return {Problem::NoModel,

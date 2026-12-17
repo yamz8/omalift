@@ -1,5 +1,6 @@
 """omalift as a script uses it: the built binary, no display."""
 
+import ctypes
 import json
 import math
 import os
@@ -12,8 +13,20 @@ import unittest
 import zlib
 
 OMALIFT = os.environ.get("OMALIFT", "build/omalift")
-# Whether the build has onnxruntime to run the model with; CMake says.
-ONNX = os.environ.get("OMALIFT_ONNX", "1") == "1"
+# Whether the build has onnxruntime (CMake says), and whether it can run the
+# model with it: onnxruntime is loaded at run time, and may not be installed.
+BUILT = os.environ.get("OMALIFT_ONNX", "1") == "1"
+
+
+def loads(library):
+    try:
+        ctypes.CDLL(library)
+        return True
+    except OSError:
+        return False
+
+
+ONNX = BUILT and loads("libonnxruntime.so.1")
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
@@ -215,7 +228,8 @@ class CommandLineTests(unittest.TestCase):
             result = run(*arguments, home=self.home, stdin=b"")
             self.assertEqual(result.returncode, 3, arguments)
             self.assertEqual(result.stdout, b"", arguments)
-            self.assertIn(b"isn't installed" if ONNX else b"built without onnxruntime", result.stderr)
+            self.assertIn(b"isn't installed" if ONNX else b"can't be loaded" if BUILT else b"built without onnxruntime",
+                          result.stderr)
             self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.home, "region-cutout.png")))
 

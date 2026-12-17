@@ -285,9 +285,11 @@ private slots:
         install(home, segment::modelDirectory, false);
         QVERIFY(segment::modelPath().isEmpty());
         const segment::Error missing = segment::available();
-        const segment::Problem expected = segment::supported() ? segment::Problem::NoModel : segment::Problem::Unsupported;
-        QCOMPARE(missing.problem, expected);
-        QVERIFY(missing.detail.contains(segment::supported() ? segment::decoderFile : "onnxruntime"));
+        // onnxruntime comes first: built without it, or with it but not
+        // loading, no model would help.
+        const bool runs = !segment::runtime();
+        QCOMPARE(missing.problem, runs ? segment::Problem::NoModel : segment::Problem::Unsupported);
+        QVERIFY(missing.detail.contains(runs ? segment::decoderFile : "onnxruntime"));
         // Omaview's, installed for it, serves when omalift has none.
         install(system, segment::omaviewModelDirectory);
         QCOMPARE(segment::modelPath(), QDir(system.filePath(segment::omaviewModelDirectory)).absolutePath());
@@ -298,7 +300,7 @@ private slots:
         QCOMPARE(segment::modelPath(), QDir(home.filePath(segment::modelDirectory)).absolutePath());
         // A file under the model's name that can't be it (a stub, a page
         // saved by mistake) is said to be damaged, before any run.
-        if (segment::supported()) {
+        if (runs) {
             const segment::Error damaged = segment::available();
             QCOMPARE(damaged.problem, segment::Problem::NoModel);
             QVERIFY2(damaged.detail.contains("damaged") && damaged.detail.contains("too small"), qPrintable(damaged.detail));

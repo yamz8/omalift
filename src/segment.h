@@ -47,7 +47,7 @@ inline constexpr int embeddingSize = 256 * 64 * 64;
 
 enum class Problem {
     None,
-    Unsupported,  // built without onnxruntime
+    Unsupported,  // built without onnxruntime, or it can't be loaded
     NoModel,      // the model's files aren't installed
     NoPicture,    // nothing to look at
     Outside,      // a point lies outside the picture
@@ -64,9 +64,12 @@ struct Error {
 };
 
 // Whether lifting can work on this machine, and if not, why not: built with
-// onnxruntime, and the model's files there. Only looks for the files, so it
-// is cheap enough to ask again whenever it may have changed.
+// onnxruntime, onnxruntime there to load (once, the first time it's asked),
+// and the model's files there. Only looks for the files, so it is cheap
+// enough to ask again whenever they may have changed. supported() is only
+// whether it was built with onnxruntime, runtime() whether it also loads.
 bool supported();
+Error runtime();
 Error available();
 // The first of those folders holding both files, or empty: the one place
 // that looks for them.
