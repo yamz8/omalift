@@ -18,6 +18,7 @@
 
 #ifdef OMALIFT_ONNX
 #include <onnxruntime_cxx_api.h>
+#include <dlfcn.h>
 #endif
 #ifdef Q_OS_LINUX
 #include <sched.h>
@@ -335,6 +336,54 @@ bool supported() {
 #endif
 }
 
+#ifdef OMALIFT_ONNX
+namespace {
+
+// onnxruntime is loaded when first needed, not linked: Arch versions its
+// symbols by release (VERS_1.32.0), so a binary linked to one release won't
+// start with the next. Only OrtGetApiBase is looked up, by name alone; the
+// API it gives is numbered, and any release from the headers' on gives it.
+// Loaded once, and never let go.
+Error loadRuntime() {
+    const auto unusable = [](const QString &why) {
+        return Error{Problem::Unsupported, "onnxruntime can't be loaded, so omalift can't lift subjects out of pictures: "
+                                               + why};
+    };
+    void *library = dlopen("libonnxruntime.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!library)
+        return unusable(QString::fromLocal8Bit(dlerror()).simplified() + '.');
+    using GetApiBase = const OrtApiBase *(*)();
+    const auto getApiBase = reinterpret_cast<GetApiBase>(dlsym(library, "OrtGetApiBase"));
+    const OrtApiBase *base = getApiBase ? getApiBase() : nullptr;
+    if (!base)
+        return unusable("libonnxruntime.so.1 isn't onnxruntime: it has no OrtGetApiBase.");
+    const QString version = QString::fromUtf8(base->GetVersionString ? base->GetVersionString() : "");
+    // Asked of an older release, GetApi prints its own complaint; a release's
+    // minor number is its API's, so an older one is told apart first.
+    const QStringList parts = version.split('.');
+    bool numbered = false;
+    const int minor = parts.size() > 1 && parts[0] == "1" ? parts[1].toInt(&numbered) : 0;
+    const OrtApi *api = numbered && minor < ORT_API_VERSION ? nullptr : base->GetApi(ORT_API_VERSION);
+    if (!api)
+        return unusable(QString("it is %1, older than the 1.%2 this omalift was built for.")
+                            .arg(version.isEmpty() ? "an unknown release" : version)
+                            .arg(ORT_API_VERSION));
+    Ort::InitApi(api);
+    return {};
+}
+
+}  // namespace
+#endif
+
+Error runtime() {
+#ifdef OMALIFT_ONNX
+    static const Error loaded = loadRuntime();
+    return loaded;
+#else
+    return {Problem::Unsupported, "This omalift was built without onnxruntime, so it can't lift subjects out of pictures."};
+#endif
+}
+
 QString modelPath() {
     // Omalift's own folder under $XDG_DATA_HOME first, then under each of
     // $XDG_DATA_DIRS, with their defaults when unset (the XDG order, as Qt
@@ -370,8 +419,8 @@ QString implausible(const QString &path) {
 }  // namespace
 
 Error available() {
-    if (!supported())
-        return {Problem::Unsupported, "This omalift was built without onnxruntime, so it can't lift subjects out of pictures."};
+    if (const Error error = runtime())
+        return error;
     const QString folder = modelPath();
     if (folder.isEmpty())
         return {Problem::NoModel,
@@ -509,6 +558,15 @@ Confidence measure(const Masks &masks, int candidate) {
     if (largest) {
         const QRect span = spans[size_t(biggest - sizes.begin())];
         c.filled = double(largest) / (qint64(span.width()) * span.height());
+        const int id = int(biggest - sizes.begin());
+        qint64 edge = 0, on = 0;
+        for (int y = span.top(); y <= span.bottom(); ++y)
+            for (int x = span.left(); x <= span.right(); ++x)
+                if (x == span.left() || x == span.right() || y == span.top() || y == span.bottom()) {
+                    ++edge;
+                    on += label[size_t(y * w + x)] == id;
+                }
+        c.rim = edge ? double(on) / edge : 0;
     }
     // Where it meets each side, leaving out the specks the cut drops (see
     // dropSpecks): a scatter of them along an edge is no part of the subject.
@@ -622,6 +680,19 @@ bool rectangle(const Confidence &c) {
     return c.filled >= 0.9;
 }
 
+bool backdrop(const Confidence &c) {
+    // From a screenshot of three windows (a photo of a cat on snow in a
+    // browser, a video editor showing a car, a slide with a statue): the
+    // snow round the cat lies along 0.58 to 0.99 of its bounding box's edge,
+    // by where it's pressed, and the cat, the car and the statue 0.06 to
+    // 0.28. Of 14 photos shown in a window, a press on the subject of each
+    // lifted a reading along 0.30 at most (a portrait the picture cuts off
+    // lies along its bottom and little of the other sides). A small reading
+    // is a few cells of the grid, where most cells are on the edge: under a
+    // twentieth of the screen it isn't told apart this way.
+    return !rectangle(c) && c.area >= 0.05 && c.rim >= 0.5;
+}
+
 int pick(const Masks &masks) {
     if (!masks.valid())
         return -1;
@@ -668,6 +739,10 @@ int pick(const Masks &masks) {
     // reading lies inside it that is a subject and no rectangle itself; when
     // every reading is a rectangle, the pick is as anywhere else.
     if (masks.screen) {
+        // What lies round a thing in a picture is no subject: a press on
+        // the snow is a press on background, as it is in the photo itself.
+        for (size_t k = 0; k < 3; ++k)
+            clean[k] = clean[k] && !backdrop(c[k]);
         int thing = -1;
         for (int k = 0; k < 3; ++k)
             if (clean[size_t(k)] && !rectangle(c[size_t(k)]) && confident(c[size_t(k)])
@@ -711,7 +786,12 @@ bool lifts(const Masks &masks, int candidate) {
     // The model's own first choice counts too: a press on background most
     // often scores the background highest, and a clean bit of it beside
     // (a patch of grass off the edge of a lawn) is no subject either.
-    return candidate >= 0 && confident(measure(masks, candidate)) && confident(measure(masks, masks.best()));
+    if (candidate < 0)
+        return false;
+    const Confidence picked = measure(masks, candidate), first = measure(masks, masks.best());
+    if (masks.screen && (backdrop(picked) || backdrop(first)))
+        return false;
+    return confident(picked) && confident(first);
 }
 
 Decision decide(const Masks &masks, int chosen, int points, bool boxed, bool pointed) {
@@ -761,6 +841,12 @@ QString unclean(const Confidence &c, bool pointed) {
 }  // namespace
 
 QString refusal(const Masks &masks, const Decision &decision, bool pointed) {
+    if (masks.screen && decision.gated) {
+        const Confidence first = measure(masks, masks.best());
+        if (backdrop(first) || (decision.reading >= 0 && backdrop(measure(masks, decision.reading))))
+            return QString("it lies along %1 of its own bounding box's edge, as what is round a thing in a picture "
+                           "does (a subject, under 50%)").arg(percent(first.rim));
+    }
     if (decision.picked && decision.reading < 0)
         return unclean(measure(masks, masks.best()), pointed);
     if (const QString why = notConfident(measure(masks, decision.reading < 0 ? masks.best() : decision.reading));

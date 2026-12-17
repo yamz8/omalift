@@ -241,7 +241,7 @@ QJsonArray candidates(const segment::Masks &masks) {
         measures.append(QJsonObject{{"score", double(c.score)}, {"area", c.area}, {"border", c.border},
                                     {"sides", QJsonObject{{"top", c.top}, {"bottom", c.bottom},
                                                           {"left", c.left}, {"right", c.right}}},
-                                    {"stability", c.stability}, {"whole", c.whole}, {"filled", c.filled},
+                                    {"stability", c.stability}, {"whole", c.whole}, {"filled", c.filled}, {"rim", c.rim},
                                     {"held", c.held},
                                     {"inside", c.boxed}, {"confident", segment::confident(c)}});
     }

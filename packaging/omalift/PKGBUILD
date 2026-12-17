@@ -1,0 +1,59 @@
+# Maintainer: yamz8 <108418515+yamz8@users.noreply.github.com>
+
+pkgname=omalift
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Lift the subject out of a picture onto transparency"
+arch=('x86_64' 'aarch64')
+url='https://github.com/yamz8/omalift'
+license=('MIT')
+options=('!debug')
+depends=('qt6-base')
+# onnxruntime is loaded at run time, not linked, so its upgrades need no
+# rebuild, and any of Arch's builds (cpu, cuda, rocm) serves. The oldest that
+# does is the release whose headers omalift was built with: 1.32's today.
+# The model is the package's whole use, so it comes with it.
+depends_x86_64=('onnxruntime>=1.32' 'omalift-mobilesam')
+makedepends=('cmake' 'gcc' 'make')
+# Arch's onnxruntime-cpu, for its headers, rather than whichever build
+# provides onnxruntime first.
+makedepends_x86_64=('onnxruntime-cpu')
+# Arch Linux ARM packages no onnxruntime yet. Built there from the headers in
+# Microsoft's release (identical to Arch's, but for training), omalift says
+# it can't lift and why, and lifts once a libonnxruntime.so.1 of 1.32 or
+# later is installed, with no rebuild.
+optdepends_aarch64=('omalift-mobilesam: the model, for when onnxruntime is installed')
+checkdepends=('python')
+_onnxruntime=1.32.0
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source_aarch64=("onnxruntime-linux-aarch64-$_onnxruntime.tgz::https://github.com/microsoft/onnxruntime/releases/download/v$_onnxruntime/onnxruntime-linux-aarch64-$_onnxruntime.tgz")
+# PLACEHOLDER: the sha256sum of the v0.2.0 tarball, once it is tagged.
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums_aarch64=('81a46251dd90da4122f4b9ceb4433f836fbc79ee1eddffca7c09033af81a1939')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  local headers=()
+  if [[ $CARCH == "aarch64" ]]; then
+    headers=(-DONNXRUNTIME_INCLUDE_DIR="$srcdir/onnxruntime-linux-aarch64-$_onnxruntime/include")
+  fi
+  # ON fails the build without onnxruntime's headers, rather than shipping a
+  # binary that can never lift.
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DOMALIFT_ONNX=ON "${headers[@]}"
+  cmake --build build
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  # With omalift-mobilesam installed (x86_64), the tests lift with the model;
+  # without it, or without onnxruntime, those are skipped and say so.
+  QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure --no-tests=error
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+
+  install -Dm755 build/omalift "$pkgdir/usr/bin/omalift"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

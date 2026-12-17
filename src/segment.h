@@ -47,7 +47,7 @@ inline constexpr int embeddingSize = 256 * 64 * 64;
 
 enum class Problem {
     None,
-    Unsupported,  // built without onnxruntime
+    Unsupported,  // built without onnxruntime, or it can't be loaded
     NoModel,      // the model's files aren't installed
     NoPicture,    // nothing to look at
     Outside,      // a point lies outside the picture
@@ -64,9 +64,12 @@ struct Error {
 };
 
 // Whether lifting can work on this machine, and if not, why not: built with
-// onnxruntime, and the model's files there. Only looks for the files, so it
-// is cheap enough to ask again whenever it may have changed.
+// onnxruntime, onnxruntime there to load (once, the first time it's asked),
+// and the model's files there. Only looks for the files, so it is cheap
+// enough to ask again whenever they may have changed. supported() is only
+// whether it was built with onnxruntime, runtime() whether it also loads.
 bool supported();
+Error runtime();
 Error available();
 // The first of those folders holding both files, or empty: the one place
 // that looks for them.
@@ -147,6 +150,10 @@ struct Confidence {
     double stability = 0;
     double whole = 0;
     double filled = 0;
+    // The share of that bounding box's own edge the largest piece lies
+    // along: a thing touches its box here and there, what lies round a
+    // thing in a picture runs along most of it.
+    double rim = 0;
     double boxed = 1;
     bool held = false;
     bool inBox = false;  // measured against a box rather than the picture
@@ -157,6 +164,10 @@ bool confident(const Confidence &c);
 // Whether a reading is only a filled rectangle: on a screen, a picture, a
 // card or a window, not a thing.
 bool rectangle(const Confidence &c);
+// Whether a reading is what lies round a thing in a picture on a screen,
+// the snow round a cat: no rectangle, for the hole the thing leaves, but
+// along most of its bounding box's edge as a rectangle is.
+bool backdrop(const Confidence &c);
 // Which of the three guesses a press means: a whole subject over a part of
 // it, a clean edge over one that drags in pieces of a neighbour. -1 when
 // none holds the press in one piece. See the rule in pick()'s body.

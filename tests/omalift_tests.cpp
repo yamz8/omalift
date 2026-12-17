@@ -205,6 +205,31 @@ private slots:
         // a part of the picture and more beside it is no thing in it.
         const Shape spilling([](int x, int y) { return std::hypot((x - 130) / 2.0, y - 100) < 15 ? 8.0f : -8.0f; });
         QCOMPARE(segment::pick(masks({0.95f, 0.967f, 0.3f}, {spilling, picture, window}, true)), 1);
+        // A press on what lies round a thing in a picture, the snow round a
+        // cat, reads as the picture with the thing cut out of it: no
+        // rectangle for the hole, and no subject. Off a screen it is as it was.
+        const Shape big = card(20, 20, 220, 170);
+        const Shape cat([](int x, int y) { return std::hypot((x - 120) / 1.5, y - 100) < 45 ? 8.0f : -8.0f; });
+        const Shape snow([=](int x, int y) { return big(x, y) > 0 && cat(x, y) < 0 ? 8.0f : -8.0f; });
+        auto pressed = [&](segment::Masks m) {
+            m.includes = {QPointF(160, 160)};  // the grid's 40,40, on the snow
+            return m;
+        };
+        const segment::Masks ground = pressed(masks({0.98f, 0.9f, 0.5f}, {snow, big, window}, true));
+        const segment::Confidence round = segment::measure(ground, 0);
+        QVERIFY2(!segment::rectangle(round) && round.rim > 0.9, qPrintable(QString::number(round.rim)));
+        QVERIFY(segment::backdrop(round));
+        QVERIFY(!segment::lifts(ground, segment::pick(ground)));
+        const segment::Masks photo = pressed(masks({0.98f, 0.9f, 0.5f}, {snow, big, window}, false));
+        QCOMPARE(segment::pick(photo), 0);
+        // The cat itself touches its box at four points, and lifts.
+        const segment::Masks thing = masks({0.98f, 0.9f, 0.5f}, {cat, big, window}, true);
+        QVERIFY2(segment::measure(thing, 0).rim < 0.2, qPrintable(QString::number(segment::measure(thing, 0).rim)));
+        QCOMPARE(segment::pick(thing), 0);
+        QVERIFY(segment::lifts(thing, 0));
+        // Too small to tell by its edge: a few cells are mostly edge.
+        const Shape dot([](int x, int y) { return std::hypot(x - 100.0, y - 100.0) < 3 ? 8.0f : -8.0f; });
+        QVERIFY(!segment::backdrop(segment::measure(masks({0.98f, 0.9f, 0.5f}, {dot, big, window}, true), 0)));
     }
 
     // A region dragged tight round a subject may cut it off along one side;
@@ -260,9 +285,11 @@ private slots:
         install(home, segment::modelDirectory, false);
         QVERIFY(segment::modelPath().isEmpty());
         const segment::Error missing = segment::available();
-        const segment::Problem expected = segment::supported() ? segment::Problem::NoModel : segment::Problem::Unsupported;
-        QCOMPARE(missing.problem, expected);
-        QVERIFY(missing.detail.contains(segment::supported() ? segment::decoderFile : "onnxruntime"));
+        // onnxruntime comes first: built without it, or with it but not
+        // loading, no model would help.
+        const bool runs = !segment::runtime();
+        QCOMPARE(missing.problem, runs ? segment::Problem::NoModel : segment::Problem::Unsupported);
+        QVERIFY(missing.detail.contains(runs ? segment::decoderFile : "onnxruntime"));
         // Omaview's, installed for it, serves when omalift has none.
         install(system, segment::omaviewModelDirectory);
         QCOMPARE(segment::modelPath(), QDir(system.filePath(segment::omaviewModelDirectory)).absolutePath());
@@ -273,7 +300,7 @@ private slots:
         QCOMPARE(segment::modelPath(), QDir(home.filePath(segment::modelDirectory)).absolutePath());
         // A file under the model's name that can't be it (a stub, a page
         // saved by mistake) is said to be damaged, before any run.
-        if (segment::supported()) {
+        if (runs) {
             const segment::Error damaged = segment::available();
             QCOMPARE(damaged.problem, segment::Problem::NoModel);
             QVERIFY2(damaged.detail.contains("damaged") && damaged.detail.contains("too small"), qPrintable(damaged.detail));

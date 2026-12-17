@@ -1,5 +1,6 @@
 """omalift as a script uses it: the built binary, no display."""
 
+import ctypes
 import json
 import math
 import os
@@ -12,12 +13,26 @@ import unittest
 import zlib
 
 OMALIFT = os.environ.get("OMALIFT", "build/omalift")
-# Whether the build has onnxruntime to run the model with; CMake says.
-ONNX = os.environ.get("OMALIFT_ONNX", "1") == "1"
+# Whether the build has onnxruntime (CMake says), and whether it can run the
+# model with it: onnxruntime is loaded at run time, and may not be installed.
+BUILT = os.environ.get("OMALIFT_ONNX", "1") == "1"
+
+
+def loads(library):
+    try:
+        ctypes.CDLL(library)
+        return True
+    except OSError:
+        return False
+
+
+ONNX = BUILT and loads("libonnxruntime.so.1")
+# Libraries by onnxruntime's name that omalift must refuse, built with it.
+FAKES = os.environ.get("OMALIFT_FAKES", "")
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
-def run(*arguments, home, data=None, stdin=b"", cwd=None):
+def run(*arguments, home, data=None, stdin=b"", cwd=None, libraries=None):
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -27,6 +42,8 @@ def run(*arguments, home, data=None, stdin=b"", cwd=None):
     # folder otherwise.
     environment.update(HOME=home, XDG_DATA_HOME=os.path.join(home, "data"),
                        XDG_DATA_DIRS=data or os.path.join(home, "share"))
+    if libraries:
+        environment["LD_LIBRARY_PATH"] = libraries
     return subprocess.run([os.path.abspath(OMALIFT), *arguments], capture_output=True, input=stdin,
                           env=environment, cwd=cwd or home, timeout=120)
 
@@ -215,7 +232,8 @@ class CommandLineTests(unittest.TestCase):
             result = run(*arguments, home=self.home, stdin=b"")
             self.assertEqual(result.returncode, 3, arguments)
             self.assertEqual(result.stdout, b"", arguments)
-            self.assertIn(b"isn't installed" if ONNX else b"built without onnxruntime", result.stderr)
+            self.assertIn(b"isn't installed" if ONNX else b"can't be loaded" if BUILT else b"built without onnxruntime",
+                          result.stderr)
             self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.home, "region-cutout.png")))
 
@@ -245,6 +263,30 @@ class CommandLineTests(unittest.TestCase):
         if installed_model():
             check = run("--check", home=self.home, data=installed_model())
             self.assertEqual((check.returncode, check.stdout, check.stderr), (0, b"", b""))
+
+    @unittest.skipUnless(BUILT and os.path.isdir(FAKES), "built without onnxruntime")
+    def test_onnxruntime_that_cannot_be_loaded_says_why(self):
+        # onnxruntime is loaded when needed, not linked, so a library by its
+        # name that can't be loaded, isn't it, or is older than the headers
+        # omalift was built with can't stop omalift starting: --check and a
+        # lift say why in one line and exit 3, the model or not.
+        broken = os.path.join(self.home, "broken")
+        os.makedirs(broken, exist_ok=True)
+        with open(os.path.join(broken, "libonnxruntime.so.1"), "wb") as file:
+            file.write(b"not a library")
+        for libraries, why in ((broken, b"libonnxruntime.so.1"),
+                               (os.path.join(FAKES, "no-api-base"), b"it has no OrtGetApiBase"),
+                               (os.path.join(FAKES, "old"), b"it is 1.20.0, older than")):
+            check = run("--check", home=self.home, data=installed_model(), libraries=libraries)
+            lift = run(self.region, home=self.home, data=installed_model(), libraries=libraries)
+            for result in (check, lift):
+                self.assertEqual(result.returncode, 3, (libraries, result.stderr))
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"onnxruntime can't be loaded", result.stderr)
+                self.assertIn(why, result.stderr)
+                self.assertEqual(result.stderr.count(b"\n"), 1, result.stderr)
+            self.assertEqual(check.stderr, lift.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "region-cutout.png")))
 
     @unittest.skipUnless(ONNX and installed_model(),
                          "built without onnxruntime, or MobileSAM isn't installed under the XDG data directories")
