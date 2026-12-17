@@ -65,7 +65,18 @@ add_test(NAME omalift_tests COMMAND omalift_tests)
 # The command is tested as a script uses it: the built binary, no display.
 add_test(NAME cli_tests
   COMMAND python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p "test_*.py")
-set_tests_properties(cli_tests PROPERTIES ENVIRONMENT "OMALIFT=$<TARGET_FILE:omalift>;OMALIFT_ONNX=${omalift_onnx}")
+set_tests_properties(cli_tests PROPERTIES ENVIRONMENT "OMALIFT=$<TARGET_FILE:omalift>;OMALIFT_ONNX=${omalift_onnx};OMALIFT_FAKES=${CMAKE_BINARY_DIR}/fakes")
+
+# Libraries by onnxruntime's name that omalift must refuse, each in a folder
+# of its own for LD_LIBRARY_PATH.
+if(omalift_onnx)
+  foreach(fake no-api-base old)
+    add_library(fake_onnxruntime_${fake} SHARED tests/fake_onnxruntime.cpp)
+    set_target_properties(fake_onnxruntime_${fake} PROPERTIES OUTPUT_NAME onnxruntime PREFIX lib SUFFIX .so.1
+                          LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fakes/${fake})
+  endforeach()
+  target_compile_definitions(fake_onnxruntime_no-api-base PRIVATE FAKE_NO_API_BASE)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS omalift RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
