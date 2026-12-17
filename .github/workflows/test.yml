@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install the dependencies
-        # The same list as packaging/PKGBUILD.proposed's depends, makedepends and checkdepends; once the package is in omarchy-pkgs, its PKGBUILD can be read here instead.
+        # The same list as packaging/omalift/PKGBUILD's depends, makedepends and checkdepends on x86_64, but the model; once the package is in omarchy-pkgs, its PKGBUILD can be read here instead.
         run: pacman -S --noconfirm --needed base-devel cmake qt6-base onnxruntime-cpu python
 
       - name: Set up an ordinary user

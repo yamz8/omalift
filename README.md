@@ -85,7 +85,7 @@ A press on the ground of a picture on a screen, the snow round a cat, reads as t
 
 omalift needs onnxruntime (1.32 or later when built with 1.32's headers), and MobileSAM's two ONNX files, `vision_encoder.onnx` (fp32) and `prompt_encoder_mask_decoder.onnx`, made from MobileSAM's official checkpoint as described below. It looks for them in `omalift/models/mobilesam/` under `$XDG_DATA_HOME` (`~/.local/share`), then under each of `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`); failing those, in Omaview's `omaview/models/mobilesam/` in the same order, so one copy serves both. It never downloads them. Without them it exits 3 and says where they belong.
 
-Both files, made this way, are attached to the [releases](https://github.com/yamz8/omalift/releases) with their SHA-256 sums; put them in `~/.local/share/omalift/models/mobilesam/`.
+Both files, made this way, are attached to the [releases](https://github.com/yamz8/omalift/releases) with their SHA-256 sums; put them in `~/.local/share/omalift/models/mobilesam/`. The recipes in `packaging/`, for Omarchy's package repository, make two packages: `omalift`, and `omalift-mobilesam`, which installs both files in `/usr/share/omalift/models/mobilesam/` with MobileSAM's licence and a notice of the conversion.
 
 ### Making the model files
 
