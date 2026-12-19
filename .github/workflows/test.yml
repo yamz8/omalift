@@ -33,9 +33,40 @@ jobs:
           useradd -m tester
           chown -R tester .
 
+      - name: Cache the model
+        id: model
+        uses: actions/cache@v4
+        with:
+          path: model
+          # The release's files, by their sums: new files, new key.
+          key: mobilesam-v0.1.0-31981c2d-dc29ca46
+
+      - name: Download the model
+        if: steps.model.outputs.cache-hit != 'true'
+        # The two files attached to the release (README.md, The model).
+        run: |
+          mkdir -p model
+          for name in vision_encoder.onnx prompt_encoder_mask_decoder.onnx; do
+            curl -fsSL --retry 4 -o "model/$name" "https://github.com/yamz8/omalift/releases/download/v0.1.0/$name"
+          done
+
+      - name: Install the model
+        # Checked every run, cached or not, then put where omalift looks for it system-wide.
+        run: |
+          cd model
+          sha256sum -c <<'SUMS'
+          31981c2d1e43b9aa9628a1e9a10ef896661d36780c75ff86084b7b4a6d255ddd  vision_encoder.onnx
+          dc29ca4641c9284a182c64b6651382d641e99376d92f29b2523b431741fe0cb1  prompt_encoder_mask_decoder.onnx
+          SUMS
+          install -Dm644 -t /usr/local/share/omalift/models/mobilesam vision_encoder.onnx prompt_encoder_mask_decoder.onnx
+
       - name: Build
         run: su tester -c bin/build
 
+      - name: Check that it can lift
+        # Fails if the build has no onnxruntime or the model isn't found, so the tests that run the model can't skip unseen.
+        run: su tester -c 'build/omalift --check'
+
       - name: Test
-        # No model is installed here, so the tests that run it are skipped and say so (README.md, Building).
+        # The model is installed, so the tests that run it run here too (README.md, Building).
         run: su tester -c bin/test
